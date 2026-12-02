@@ -8,7 +8,9 @@ import {
   filterSessions,
   formatDisplayCurrencyAmount,
   formatMoney,
+  formatMonthLabel,
   formatSubscriptionMoney,
+  getCurrentMonthKey,
   getSessionModelBreakdown,
   getSessionSubagentBreakdown,
   getTaxLabel,
@@ -35,6 +37,7 @@ export interface CliReportOptions {
   currency?: Currency;
   toolFilter?: ToolFilter;
   timeRange?: TimeRange;
+  monthKey?: string;
   json?: boolean;
 }
 
@@ -66,13 +69,20 @@ export function printCliReport(snapshot: BurnrateSnapshot, options: CliReportOpt
   const currency: Currency = options.currency || 'USD';
   const toolFilter: ToolFilter = options.toolFilter || 'all';
   const timeRange: TimeRange = options.timeRange || 'all';
+  const monthKey = options.monthKey;
   const includeDeleted = snapshot.settings?.includeDeletedInTotals ?? true;
   const trackingStartAt = snapshot.settings?.trackingStartAt;
 
-  const activeSessions = filterSessions(snapshot.sessions, { toolFilter, timeRange, trackingStartAt });
+  const activeSessions = filterSessions(snapshot.sessions, {
+    toolFilter,
+    timeRange,
+    monthKey,
+    trackingStartAt,
+  });
   const deletedSessions = filterSessions(snapshot.deletedSessions || [], {
     toolFilter,
     timeRange,
+    monthKey,
     trackingStartAt,
   });
   const trackedDeletedSessions = deletedSessions.filter((s) => !s.untrackedHistory);
@@ -84,7 +94,7 @@ export function printCliReport(snapshot: BurnrateSnapshot, options: CliReportOpt
       workspacesToJson(
         workspaceGroups,
         currency,
-        { toolFilter, timeRange },
+        { toolFilter, timeRange, monthKey },
         includeDeleted ? deletedSessions : []
       )
     );
@@ -182,7 +192,11 @@ export function printCliReport(snapshot: BurnrateSnapshot, options: CliReportOpt
   const subRatio = displayedSub > 0 ? ((displayedCost / displayedSub) * 100).toFixed(0) : '0';
   const activeFilters: string[] = [];
   if (toolFilter !== 'all') activeFilters.push(`Tool: ${toolFilter}`);
-  if (timeRange !== 'all') activeFilters.push(`Range: ${timeRange}`);
+  if (timeRange !== 'all') {
+    activeFilters.push(
+      `Range: ${timeRange === 'month' ? formatMonthLabel(monthKey || getCurrentMonthKey(), 'short') : timeRange}`
+    );
+  }
   if (currency !== 'USD') activeFilters.push(`Currency: ${currency}`);
 
   console.log('');

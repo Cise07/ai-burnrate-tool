@@ -586,6 +586,7 @@ export async function fetchAntigravityLiveQuota(opts: {
       }
 
       const rawMsg = (errObj?.stderr || errObj?.message || 'agy -p /usage failed').trim();
+      const safeMsg = String(sanitizeRawPayload(rawMsg) || 'agy -p /usage failed');
       const authErr = isAuthErrorText(rawMsg);
       if (!authErr && opts.previous && opts.previous.windows.length > 0) {
         return {
@@ -593,7 +594,7 @@ export async function fetchAntigravityLiveQuota(opts: {
             ...opts.previous,
             status: 'stale' as const,
             serverNowMs: fetchedAtMs,
-            error: { code: 'REFRESH_FAILED', message: rawMsg },
+            error: { code: 'REFRESH_FAILED', message: safeMsg },
           },
           rawPayloadSanitized: loadQuotaStore().rawPayloads?.antigravity ?? null,
           authFailed: false,
@@ -604,9 +605,9 @@ export async function fetchAntigravityLiveQuota(opts: {
           { fetchedAtMs, serverNowMs: fetchedAtMs, creditsBalance },
           authErr ? 'auth_error' : 'unavailable',
           authErr ? 'AUTH_REQUIRED' : 'CLI_EXEC_FAILED',
-          rawMsg
+          safeMsg
         ),
-        rawPayloadSanitized: { error: rawMsg },
+        rawPayloadSanitized: sanitizeRawPayload({ error: rawMsg }),
         authFailed: authErr,
       };
     }
@@ -649,14 +650,15 @@ export async function fetchAntigravityLiveQuota(opts: {
     return { snapshot: isolated.snapshot, rawPayloadSanitized: isolated.rawPayloadSanitized };
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'Unexpected Antigravity fetch failure';
+    const safeMsg = String(sanitizeRawPayload(rawMsg) || 'Unexpected Antigravity fetch failure');
     return {
       snapshot: buildUnavailableSnapshot(
         { fetchedAtMs, serverNowMs: Date.now() },
         'unavailable',
         'UNEXPECTED_ERROR',
-        rawMsg
+        safeMsg
       ),
-      rawPayloadSanitized: { error: rawMsg },
+      rawPayloadSanitized: sanitizeRawPayload({ error: rawMsg }),
     };
   }
 }

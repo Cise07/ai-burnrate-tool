@@ -4,6 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { Currency, TimeRange, ToolFilter } from '../core/analytics.js';
 import {
   createBackupBundle,
@@ -29,6 +30,7 @@ export interface LaunchDefaults {
   currency?: Currency;
   toolFilter?: ToolFilter;
   timeRange?: TimeRange;
+  monthKey?: string;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -36,16 +38,36 @@ const MIME_TYPES: Record<string, string> = {
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
 };
+
+const PUBLIC_PWA_ASSET_PATHS = new Set([
+  '/apple-touch-icon.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/logo.svg',
+  '/manifest.webmanifest',
+]);
+
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.css', '.svg', '.json', '.webmanifest']);
+const HASHED_ASSET_RE = /^\/assets\/.+-[A-Za-z0-9_-]{8}\.[a-z0-9]+$/i;
+
+function acceptsGzip(req: http.IncomingMessage): boolean {
+  const enc = req.headers['accept-encoding'];
+  const val = Array.isArray(enc) ? enc.join(',') : enc || '';
+  return /\bgzip\b/i.test(val);
+}
 
 const AUTH_COOKIE_NAME = 'burnrate_auth';
 const MAX_AUTH_FAILURES = 5;
 const MAX_GLOBAL_AUTH_FAILURES = 25;
 const AUTH_LOCKOUT_MS = 60_000;
+const MAX_SSE_CLIENTS = 32;
 
 function normalizeHostname(rawHost: string): string {
   return rawHost.trim().toLowerCase().replace(/\.$/, '');
@@ -118,9 +140,21 @@ function isAllowedOriginHeader(originHeader: string, localOnly: boolean): boolea
   }
 }
 
-function isLocalClient(req: http.IncomingMessage): boolean {
+function isLoopbackRemote(req: http.IncomingMessage): boolean {
   const remote = req.socket.remoteAddress || '';
   return remote === '127.0.0.1' || remote === '::ffff:127.0.0.1' || remote === '::1';
+}
+
+function isLocalClient(req: http.IncomingMessage): boolean {
+  if (
+    req.headers['x-forwarded-for'] ||
+    req.headers['x-forwarded-host'] ||
+    req.headers['x-forwarded-proto'] ||
+    req.headers.forwarded
+  ) {
+    return false;
+  }
+  return isLoopbackRemote(req);
 }
 
 function escapeHtml(text: string): string {
@@ -171,7 +205,12 @@ function isTrustedApiPostRequest(req: http.IncomingMessage, localOnly: boolean):
   return req.headers['x-burnrate-client'] === '1' || secFetchSite === 'same-origin';
 }
 
-function isTrustedAuthFormPost(req: http.IncomingMessage, localOnly: boolean): boolean {
+function isTrustedAuthFormPost(
+  req: http.IncomingMessage,
+  localOnly: boolean,
+  csrfToken?: string,
+  expectedCsrfToken?: string
+): boolean {
   const secFetchSite = req.headers['sec-fetch-site'];
   if (typeof secFetchSite === 'string' && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
     return false;
@@ -179,10 +218,13 @@ function isTrustedAuthFormPost(req: http.IncomingMessage, localOnly: boolean): b
 
   const origin = req.headers.origin;
   if (typeof origin === 'string') {
+    if (origin === 'null') {
+      return Boolean(csrfToken && expectedCsrfToken && verifySecret(csrfToken, expectedCsrfToken));
+    }
     return isAllowedOriginHeader(origin, localOnly);
   }
 
-  return true;
+  return Boolean(csrfToken && expectedCsrfToken && verifySecret(csrfToken, expectedCsrfToken));
 }
 
 function computeDashboardCsp(htmlFilePath: string): string {
@@ -228,7 +270,7 @@ function getPrimaryLanIp(): string | null {
 
       let score = 0;
       if (/wi-fi|wlan|wifi|ethernet|en0|eth/i.test(name)) score += 30;
-      if (/vethernet|wsl|docker|vmware|virtualbox|vbox|hyper-v|loopback|tun|tap|tailscale/i.test(name)) {
+      if (/vethernet|wsl|docker|vmware|virtualbox|vbox|hyper-v|loopback|tun|tap/i.test(name)) {
         score -= 50;
       }
       if (info.address.startsWith('192.168.')) score += 20;
@@ -267,7 +309,7 @@ function readRequestBody(req: http.IncomingMessage, maxBytes = 4096): Promise<st
   });
 }
 
-function renderMobileAuthHtml(errorMessage?: string): string {
+function renderMobileAuthHtml(csrfToken: string, errorMessage?: string): string {
   const errBlock = errorMessage
     ? `<p class="err">${escapeHtml(errorMessage)}</p>`
     : '<p class="sub">Enter the 6-digit code shown in your terminal.</p>';
@@ -275,13 +317,23 @@ function renderMobileAuthHtml(errorMessage?: string): string {
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>ai-burnrate-tool · Mobile Access</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<meta name="theme-color" content="#09090b"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="Burnrate"/>
+<link rel="icon" type="image/svg+xml" href="/logo.svg"/>
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png"/>
+<link rel="manifest" href="/manifest.webmanifest"/>
+<title>Burnrate · Mobile Access</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
-  body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#09090b;color:#f4f4f5;font-family:ui-sans-serif,system-ui,sans-serif}
+  body{min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:calc(24px + env(safe-area-inset-top,0px)) 24px calc(24px + env(safe-area-inset-bottom,0px));background:#09090b;color:#f4f4f5;font-family:ui-sans-serif,system-ui,sans-serif}
   .card{width:100%;max-width:360px;padding:28px 24px;border-radius:18px;background:#111115;border:1px solid #27272a;box-shadow:0 24px 60px rgba(0,0,0,.6)}
-  .badge{display:inline-flex;align-items:center;gap:8px;font-family:ui-monospace,monospace;font-size:12px;color:#34d399;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.35);padding:4px 10px;border-radius:999px;margin-bottom:14px}
+  .head{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+  .app-icon{width:44px;height:44px;border-radius:11px;border:1px solid #27272a;object-fit:cover;flex-shrink:0}
+  .badge{display:inline-flex;align-items:center;gap:8px;font-family:ui-monospace,monospace;font-size:11px;color:#34d399;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.35);padding:4px 10px;border-radius:999px}
   h1{font-size:20px;font-weight:700;margin-bottom:6px}
   .sub{font-size:13px;color:#a1a1aa;margin-bottom:18px;line-height:1.45}
   .err{font-size:13px;color:#fb7185;margin-bottom:18px;line-height:1.45}
@@ -293,9 +345,13 @@ function renderMobileAuthHtml(errorMessage?: string): string {
 </head>
 <body>
   <form class="card" method="POST" action="/__auth">
-    <div class="badge">● AI-BURNRATE-TOOL LAN</div>
+    <div class="head">
+      <img class="app-icon" src="/apple-touch-icon.png" alt="Burnrate" width="44" height="44"/>
+      <div class="badge">● AI-BURNRATE-TOOL LAN</div>
+    </div>
     <h1>Mobile Access</h1>
     ${errBlock}
+    <input type="hidden" name="csrf" value="${escapeHtml(csrfToken)}" />
     <input name="code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" autofocus required />
     <button type="submit">Unlock Dashboard</button>
   </form>
@@ -442,6 +498,7 @@ export async function startServer(
   const mobileCode = String(crypto.randomInt(100000, 1000000));
   const qrToken = crypto.randomBytes(16).toString('hex');
   const authSessionToken = crypto.randomBytes(24).toString('hex');
+  const authFormCsrfToken = crypto.randomBytes(16).toString('hex');
   const withFreshQuotas = (snap: BurnrateSnapshot): BurnrateSnapshot => {
     const serverNowMs = Date.now();
     return {
@@ -452,6 +509,18 @@ export async function startServer(
   };
 
   let currentSnapshot = withFreshQuotas(initialSnapshot);
+  let cachedStatsPayload: { snapRef: BurnrateSnapshot; json: string; gzip: Buffer } | null = null;
+  const staticGzipCache = new Map<string, { mtimeMs: number; size: number; gzip: Buffer }>();
+
+  const getSerializedStats = (snap: BurnrateSnapshot): { json: string; gzip: Buffer } => {
+    if (cachedStatsPayload && cachedStatsPayload.snapRef === snap) {
+      return cachedStatsPayload;
+    }
+    const json = JSON.stringify(snap);
+    const gzip = zlib.gzipSync(Buffer.from(json, 'utf-8'), { level: 5 });
+    cachedStatsPayload = { snapRef: snap, json, gzip };
+    return cachedStatsPayload;
+  };
 
   const sseClients = new Set<http.ServerResponse>();
   const sockets = new Set<net.Socket>();
@@ -474,8 +543,16 @@ export async function startServer(
   };
 
   const sendSsePayload = (res: http.ServerResponse, event: string, data: unknown) => {
-    res.write(`event: ${event}\n`);
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
+    if (res.writableEnded || res.destroyed) {
+      sseClients.delete(res);
+      return;
+    }
+    try {
+      res.write(`event: ${event}\n`);
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      sseClients.delete(res);
+    }
   };
 
   const broadcast = (snapshot: BurnrateSnapshot, changedPath?: string) => {
@@ -486,7 +563,7 @@ export async function startServer(
       changedPath: changedPath || null,
       timestamp: new Date(fresh.serverNowMs ?? Date.now()).toISOString(),
     };
-    for (const client of sseClients) {
+    for (const client of Array.from(sseClients)) {
       sendSsePayload(client, 'update', payload);
     }
   };
@@ -500,15 +577,25 @@ export async function startServer(
   }
 
   const heartbeatInterval = setInterval(() => {
-    for (const client of sseClients) {
-      client.write(`: heartbeat ${Date.now()}\n\n`);
+    const beat = `: heartbeat ${Date.now()}\n\n`;
+    for (const client of Array.from(sseClients)) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.write(beat);
+      } catch {
+        sseClients.delete(client);
+      }
     }
   }, 15000);
 
   const authHeaders = {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    'Referrer-Policy': 'same-origin',
+    'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
   };
 
   const server = http.createServer((req, res) => {
@@ -530,7 +617,10 @@ export async function startServer(
         const reqUrl = new URL(req.url || '/', `http://localhost:${port}`);
         const pathname = reqUrl.pathname;
 
-        if (!isLocalClient(req)) {
+        const isPublicPwaAsset =
+          (req.method === 'GET' || req.method === 'HEAD') && PUBLIC_PWA_ASSET_PATHS.has(pathname);
+
+        if (!isLocalClient(req) && !isPublicPwaAsset) {
           const clientIp = req.socket.remoteAddress || 'unknown';
           const cookies = parseCookies(req.headers.cookie);
           const isAuthed = Boolean(
@@ -553,7 +643,12 @@ export async function startServer(
             const lockedSec = authLimiter.checkLockoutSeconds(clientIp);
             if (lockedSec > 0) {
               res.writeHead(429, { ...authHeaders, 'Retry-After': String(lockedSec) });
-              res.end(renderMobileAuthHtml(`Too many failed attempts. Try again in ${lockedSec} seconds.`));
+              res.end(
+                renderMobileAuthHtml(
+                  authFormCsrfToken,
+                  `Too many failed attempts. Try again in ${lockedSec} seconds.`
+                )
+              );
               return;
             }
             if (verifySecret(candidate, expected)) {
@@ -569,19 +664,19 @@ export async function startServer(
             await new Promise((r) => setTimeout(r, 400));
             if (newLockSec > 0) {
               res.writeHead(429, { ...authHeaders, 'Retry-After': String(newLockSec) });
-              res.end(renderMobileAuthHtml(`Too many failed attempts. Try again in ${newLockSec} seconds.`));
+              res.end(
+                renderMobileAuthHtml(
+                  authFormCsrfToken,
+                  `Too many failed attempts. Try again in ${newLockSec} seconds.`
+                )
+              );
             } else {
               res.writeHead(401, authHeaders);
-              res.end(renderMobileAuthHtml(invalidMessage));
+              res.end(renderMobileAuthHtml(authFormCsrfToken, invalidMessage));
             }
           };
 
           if (pathname === '/__auth' && req.method === 'POST') {
-            if (!isTrustedAuthFormPost(req, localOnly)) {
-              res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-              res.end('Forbidden');
-              return;
-            }
             const rawBody = await readRequestBody(req);
             if (rawBody === null) {
               res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -589,6 +684,18 @@ export async function startServer(
               return;
             }
             const form = new URLSearchParams(rawBody);
+            if (
+              !isTrustedAuthFormPost(
+                req,
+                localOnly,
+                form.get('csrf') || undefined,
+                authFormCsrfToken
+              )
+            ) {
+              res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+              res.end('Forbidden');
+              return;
+            }
             await handleSecretAttempt(
               form.get('code') || '',
               mobileCode,
@@ -600,9 +707,24 @@ export async function startServer(
 
           const queryQr = reqUrl.searchParams.get('qr');
           if (queryQr !== null) {
+            const secFetchSite = req.headers['sec-fetch-site'];
+            const secFetchMode = req.headers['sec-fetch-mode'];
+            if (
+              (typeof secFetchSite === 'string' &&
+                secFetchSite !== 'none' &&
+                secFetchSite !== 'same-origin') ||
+              (typeof secFetchMode === 'string' && secFetchMode !== 'navigate')
+            ) {
+              res.writeHead(403, {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store',
+              });
+              res.end('Forbidden');
+              return;
+            }
             reqUrl.searchParams.delete('qr');
             const qs = reqUrl.searchParams.toString();
-            const safePath = '/' + pathname.replace(/^\/+/, '');
+            const safePath = '/' + pathname.replace(/^[\\/]+/, '').replace(/\\/g, '/');
             await handleSecretAttempt(
               queryQr,
               qrToken,
@@ -624,11 +746,16 @@ export async function startServer(
             const lockedSec = authLimiter.checkLockoutSeconds(clientIp);
             if (lockedSec > 0) {
               res.writeHead(429, { ...authHeaders, 'Retry-After': String(lockedSec) });
-              res.end(renderMobileAuthHtml(`Too many failed attempts. Try again in ${lockedSec} seconds.`));
+              res.end(
+                renderMobileAuthHtml(
+                  authFormCsrfToken,
+                  `Too many failed attempts. Try again in ${lockedSec} seconds.`
+                )
+              );
               return;
             }
             res.writeHead(401, authHeaders);
-            res.end(renderMobileAuthHtml());
+            res.end(renderMobileAuthHtml(authFormCsrfToken));
             return;
           }
         }
@@ -640,6 +767,16 @@ export async function startServer(
         }
 
         if (pathname === '/api/events' && req.method === 'GET') {
+          if (sseClients.size >= MAX_SSE_CLIENTS) {
+            res.writeHead(503, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+            });
+            res.end(JSON.stringify({ error: 'Too many active SSE clients' }));
+            return;
+          }
+          req.setTimeout?.(0);
+          res.setTimeout?.(0);
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
@@ -648,13 +785,21 @@ export async function startServer(
           });
 
           sseClients.add(res);
-          const initSnap = withFreshQuotas(currentSnapshot);
-          currentSnapshot = initSnap;
-          sendSsePayload(res, 'init', {
-            snapshot: initSnap,
-            changedPath: null,
-            timestamp: new Date(initSnap.serverNowMs ?? Date.now()).toISOString(),
-          });
+          const skipInit = reqUrl.searchParams.get('skipInit') === '1';
+          if (skipInit) {
+            sendSsePayload(res, 'ready', {
+              ok: true,
+              timestamp: new Date().toISOString(),
+            });
+          } else {
+            const initSnap = withFreshQuotas(currentSnapshot);
+            currentSnapshot = initSnap;
+            sendSsePayload(res, 'init', {
+              snapshot: initSnap,
+              changedPath: null,
+              timestamp: new Date(initSnap.serverNowMs ?? Date.now()).toISOString(),
+            });
+          }
 
           const cleanup = () => sseClients.delete(res);
           req.on('close', cleanup);
@@ -672,13 +817,28 @@ export async function startServer(
         }
 
         if (pathname === '/api/stats' && req.method === 'GET') {
-          const fresh = withFreshQuotas(currentSnapshot);
-          currentSnapshot = fresh;
-          res.writeHead(200, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store, no-cache, must-revalidate',
-          });
-          res.end(JSON.stringify(fresh));
+          const nowMs = Date.now();
+          if (!currentSnapshot.serverNowMs || nowMs - currentSnapshot.serverNowMs >= 2000) {
+            currentSnapshot = withFreshQuotas(currentSnapshot);
+          }
+          const serialized = getSerializedStats(currentSnapshot);
+          if (acceptsGzip(req)) {
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Encoding': 'gzip',
+              'Content-Length': String(serialized.gzip.length),
+              Vary: 'Accept-Encoding',
+              'Cache-Control': 'no-store, no-cache, must-revalidate',
+            });
+            res.end(serialized.gzip);
+          } else {
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              Vary: 'Accept-Encoding',
+              'Cache-Control': 'no-store, no-cache, must-revalidate',
+            });
+            res.end(serialized.json);
+          }
           return;
         }
 
@@ -896,8 +1056,16 @@ export async function startServer(
           return;
         }
 
-        if (pathname === '/api/quota/debug' && req.method === 'GET') {
-          const force = reqUrl.searchParams.get('force') === '1';
+        if (pathname === '/api/quota/debug' && (req.method === 'GET' || req.method === 'POST')) {
+          let force = false;
+          if (req.method === 'POST') {
+            if (!isTrustedApiPostRequest(req, localOnly)) {
+              res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ error: 'Cross-origin request rejected' }));
+              return;
+            }
+            force = true;
+          }
           const entries = await defaultQuotaEngine.collectDiagnostics({ force });
           if (res.writableEnded || res.destroyed) return;
           res.writeHead(200, {
@@ -1000,18 +1168,63 @@ export async function startServer(
         }
 
         if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+          if (isPublicPwaAsset) {
+            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Not Found');
+            return;
+          }
           filePath = path.join(publicDir, 'index.html');
         }
 
         if (fs.existsSync(filePath)) {
+          const stat = fs.statSync(filePath);
           const ext = path.extname(filePath).toLowerCase();
           const contentType = MIME_TYPES[ext] || 'application/octet-stream';
           const headers: Record<string, string> = { 'Content-Type': contentType };
           if (ext === '.html') {
             headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
             headers['Content-Security-Policy'] = getDashboardCsp(filePath);
+          } else if (HASHED_ASSET_RE.test(pathname)) {
+            headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+          } else if (isPublicPwaAsset) {
+            headers['Cache-Control'] = 'public, max-age=86400';
+          }
+
+          if (COMPRESSIBLE_EXTS.has(ext) && stat.size >= 512 && acceptsGzip(req)) {
+            let entry = staticGzipCache.get(filePath);
+            if (!entry || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
+              const rawBuf = fs.readFileSync(filePath);
+              entry = {
+                mtimeMs: stat.mtimeMs,
+                size: stat.size,
+                gzip: zlib.gzipSync(rawBuf, { level: 6 }),
+              };
+              if (staticGzipCache.size >= 32) {
+                staticGzipCache.clear();
+              }
+              staticGzipCache.set(filePath, entry);
+            }
+            headers['Content-Encoding'] = 'gzip';
+            headers['Content-Length'] = String(entry.gzip.length);
+            headers.Vary = 'Accept-Encoding';
+            res.writeHead(200, headers);
+            if (req.method === 'HEAD') {
+              res.end();
+              return;
+            }
+            res.end(entry.gzip);
+            return;
+          }
+
+          headers['Content-Length'] = String(stat.size);
+          if (COMPRESSIBLE_EXTS.has(ext)) {
+            headers.Vary = 'Accept-Encoding';
           }
           res.writeHead(200, headers);
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
           const stream = fs.createReadStream(filePath);
           stream.on('error', () => {
             if (!res.writableEnded) res.destroy();
@@ -1031,6 +1244,11 @@ export async function startServer(
       }
     })();
   });
+
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 15_000;
+  server.maxConnections = 128;
 
   server.on('connection', (socket) => {
     sockets.add(socket);

@@ -229,7 +229,7 @@ test('Pricing sanitization prevents prototype pollution and strips unknown prope
   assert.equal('extraEvil' in sanitized['claude-sonnet-4'], false);
 
   const imported = importPricingLedger({
-    updatedAt: '2026-11-27',
+    updatedAt: '2099-01-01',
     models: maliciousPayload,
   });
   assert.equal(Object.prototype.polluted, undefined);
@@ -414,7 +414,284 @@ test('LAN QR token replaces ?code= query auth when LAN interface is present', as
       ? qrRes.headers['set-cookie'][0]
       : String(qrRes.headers['set-cookie'] || '');
     assert.match(cookieHeader, /burnrate_auth=[0-9a-f]+; Path=\/; HttpOnly; SameSite=Lax/);
+
+    // LAN mobile browser POST /__auth: GET login form sends Referrer-Policy: same-origin + hidden csrf token
+    const loginHost = server.lanIp;
+    const loginPage = await rawHttpRequest({
+      host: loginHost,
+      port: server.port,
+      reqPath: '/',
+      headers: { Host: `${loginHost}:${server.port}` },
+    });
+    assert.equal(loginPage.status, 401);
+    assert.equal(loginPage.headers['referrer-policy'], 'same-origin');
+    assert.match(loginPage.body, /AI-BURNRATE-TOOL LAN/);
+    const csrfMatch = loginPage.body.match(/name="csrf"\s+value="([0-9a-f]+)"/i);
+    assert.ok(csrfMatch && csrfMatch[1], 'login form must embed hidden CSRF token');
+    const csrfToken = csrfMatch[1];
+
+    // Browser sending Origin: null succeeds with valid hidden csrf token
+    const nullOriginValidCsrf = await rawHttpRequest({
+      host: loginHost,
+      port: server.port,
+      method: 'POST',
+      reqPath: '/__auth',
+      headers: {
+        Host: `${loginHost}:${server.port}`,
+        Origin: 'null',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: `csrf=${encodeURIComponent(csrfToken)}&code=${encodeURIComponent(server.mobileCode)}`,
+    });
+    assert.equal(nullOriginValidCsrf.status, 303);
+    assert.ok(nullOriginValidCsrf.headers['set-cookie']);
+
+    // Origin: null WITHOUT valid csrf token must still be rejected (403)
+    const nullOriginNoCsrf = await rawHttpRequest({
+      host: loginHost,
+      port: server.port,
+      method: 'POST',
+      reqPath: '/__auth',
+      headers: {
+        Host: `${loginHost}:${server.port}`,
+        Origin: 'null',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: `code=${encodeURIComponent(server.mobileCode)}`,
+    });
+    assert.equal(nullOriginNoCsrf.status, 403);
+
+    // Cross-origin attacker POST /__auth must still be rejected (403) even with csrf
+    const evilOriginPost = await rawHttpRequest({
+      host: loginHost,
+      port: server.port,
+      method: 'POST',
+      reqPath: '/__auth',
+      headers: {
+        Host: `${loginHost}:${server.port}`,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: `csrf=${encodeURIComponent(csrfToken)}&code=${encodeURIComponent(server.mobileCode)}`,
+    });
+    assert.equal(evilOriginPost.status, 403);
+
+    // X-Forwarded-Proto from loopback must never bypass auth
+    const protoOnlyRes = await rawHttpRequest({
+      host: '127.0.0.1',
+      port: server.port,
+      reqPath: '/api/stats',
+      headers: {
+        Host: `localhost:${server.port}`,
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    assert.equal(protoOnlyRes.status, 401);
+
+    // Public PWA icon & manifest are accessible on LAN for iOS Add to Home Screen
+    const builtIconPath = path.join(rootDir, 'dist', 'public', 'apple-touch-icon.png');
+    if (fs.existsSync(builtIconPath)) {
+      const iconRes = await rawHttpRequest({
+        host: server.lanIp,
+        port: server.port,
+        reqPath: '/apple-touch-icon.png',
+        headers: { Host: `${server.lanIp}:${server.port}` },
+      });
+      assert.equal(iconRes.status, 200);
+    }
+
+    // Backslash or protocol-relative paths in ?qr= redirect must never become open redirects
+    const qrBackslashRes = await rawHttpRequest({
+      host: server.lanIp,
+      port: server.port,
+      reqPath: `/\\evil.example?qr=${encodeURIComponent(server.qrToken)}`,
+      headers: { Host: `${server.lanIp}:${server.port}` },
+    });
+    assert.equal(qrBackslashRes.status, 303);
+    assert.equal(qrBackslashRes.headers.location, '/');
+
+    const qrDoubleSlashRes = await rawHttpRequest({
+      host: server.lanIp,
+      port: server.port,
+      reqPath: `///evil.example/path?qr=${encodeURIComponent(server.qrToken)}`,
+      headers: { Host: `${server.lanIp}:${server.port}` },
+    });
+    assert.equal(qrDoubleSlashRes.status, 303);
+    assert.ok(
+      typeof qrDoubleSlashRes.headers.location === 'string' &&
+        qrDoubleSlashRes.headers.location.startsWith('/') &&
+        !qrDoubleSlashRes.headers.location.startsWith('//') &&
+        !qrDoubleSlashRes.headers.location.startsWith('/\\')
+    );
+
+    // Cross-site ?qr= subresource (e.g. <img src="...?qr=bad">) must return 403 and never consume rate-limit attempts
+    for (let i = 0; i < 6; i++) {
+      const crossSiteQr = await rawHttpRequest({
+        host: server.lanIp,
+        port: server.port,
+        reqPath: `/?qr=wrong-token-${i}`,
+        headers: {
+          Host: `${server.lanIp}:${server.port}`,
+          'Sec-Fetch-Site': 'cross-site',
+          'Sec-Fetch-Mode': 'no-cors',
+        },
+      });
+      assert.equal(crossSiteQr.status, 403);
+    }
+    // Legitimate QR scan right after must still succeed (not locked out by cross-site img probes)
+    const qrStillWorks = await rawHttpRequest({
+      host: server.lanIp,
+      port: server.port,
+      reqPath: `/?qr=${encodeURIComponent(server.qrToken)}`,
+      headers: {
+        Host: `${server.lanIp}:${server.port}`,
+        'Sec-Fetch-Site': 'none',
+        'Sec-Fetch-Mode': 'navigate',
+      },
+    });
+    assert.equal(qrStillWorks.status, 303);
+
+    // POST /__auth with no Origin AND no CSRF token must be rejected (403)
+    const missingOriginNoCsrf = await rawHttpRequest({
+      host: loginHost,
+      port: server.port,
+      method: 'POST',
+      reqPath: '/__auth',
+      headers: {
+        Host: `${loginHost}:${server.port}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: `code=${encodeURIComponent(server.mobileCode)}`,
+    });
+    assert.equal(missingOriginNoCsrf.status, 403);
+
+    // Cross-origin POST /api/quota/debug must be rejected (403)
+    const evilDebugPost = await rawHttpRequest({
+      host: '127.0.0.1',
+      port: server.port,
+      method: 'POST',
+      reqPath: '/api/quota/debug',
+      headers: {
+        Host: `localhost:${server.port}`,
+        Origin: 'https://evil.example',
+      },
+    });
+    assert.equal(evilDebugPost.status, 403);
   } finally {
     await server.close();
   }
+});
+
+test('CSV export neutralizes formula injection and backup ledger import drops 0-turn stubs and extra fields', async () => {
+  const analyticsMod = await import(
+    pathToFileURL(path.join(rootDir, 'dist', 'core', 'analytics.js')).href
+  );
+  const ledgerMod = await import(
+    pathToFileURL(path.join(rootDir, 'dist', 'core', 'session-ledger.js')).href
+  );
+
+  const wsGroups = analyticsMod.buildWorkspaceGroups([
+    {
+      sessionId: 'csv-sec-1',
+      sessionTitle: '=HYPERLINK("https://evil.example","click")',
+      source: 'antigravity',
+      workspace: '+evil-ws',
+      workspaceName: '@evil-name',
+      filePath: '~/.gemini/test.jsonl',
+      startedAt: '2026-12-01T10:00:00.000Z',
+      lastActiveAt: '2026-12-01T10:05:00.000Z',
+      primaryModel: 'gemini-4-carbon',
+      primaryModelLabel: 'Gemini 4 Carbon',
+      turns: 1,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 150,
+      costUSD: 0.5,
+      cacheSavingsUSD: 0,
+      estimatedTurns: 0,
+      turnHistory: [],
+    },
+  ]);
+
+  const csv = analyticsMod.workspacesToCsv(wsGroups, 'USD');
+  assert.ok(csv.includes("'@evil-name"), 'leading @ must be neutralized');
+  assert.ok(csv.includes("'+evil-ws"), 'leading + must be neutralized');
+  assert.ok(csv.includes(`"'=HYPERLINK(""https://evil.example"",""click"")"`), 'leading = must be neutralized');
+
+  const imported = ledgerMod.importSessionLedgerSnapshot(
+    {
+      version: 1,
+      updatedAt: '2026-12-02T00:00:00.000Z',
+      sessions: {
+        'antigravity:empty-stub': {
+          sessionId: 'empty-stub',
+          sessionTitle: 'Empty',
+          source: 'antigravity',
+          workspace: '~/repo',
+          workspaceName: 'repo',
+          filePath: '',
+          startedAt: '2026-12-01T10:00:00.000Z',
+          lastActiveAt: '2026-12-01T10:00:00.000Z',
+          primaryModel: 'none',
+          primaryModelLabel: '—',
+          turns: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 0,
+          costUSD: 0,
+          cacheSavingsUSD: 0,
+          estimatedTurns: 0,
+          turnHistory: [],
+        },
+        'antigravity:real-chat': {
+          sessionId: 'real-chat',
+          sessionTitle: 'Real Chat',
+          source: 'antigravity',
+          workspace: '~/repo',
+          workspaceName: 'repo',
+          filePath: '',
+          startedAt: '2026-12-01T10:00:00.000Z',
+          lastActiveAt: '2026-12-01T10:05:00.000Z',
+          primaryModel: 'gemini-4-carbon',
+          primaryModelLabel: 'Gemini 4 Carbon',
+          turns: 1,
+          inputTokens: 1000,
+          outputTokens: 200,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 1200,
+          costUSD: 0.01,
+          cacheSavingsUSD: 0,
+          estimatedTurns: 0,
+          turnHistory: [
+            {
+              timestamp: '2026-12-01T10:05:00.000Z',
+              model: 'gemini-4-carbon',
+              normalizedModel: 'gemini-4-carbon',
+              modelLabel: 'Gemini 4 Carbon',
+              inputTokens: 1000,
+              outputTokens: 200,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalTokens: 1200,
+              costUSD: 0.01,
+              cacheSavingsUSD: 0,
+              estimated: false,
+            },
+          ],
+          injectedExtraProp: 'must-be-stripped',
+        },
+      },
+    },
+    'replace'
+  );
+  assert.equal(imported.importedSessions, 1);
+  const exported = ledgerMod.exportSessionLedgerSnapshot();
+  assert.equal(exported.sessions['antigravity:empty-stub'], undefined);
+  assert.ok(exported.sessions['antigravity:real-chat']);
+  assert.equal(exported.sessions['antigravity:real-chat'].injectedExtraProp, undefined);
 });

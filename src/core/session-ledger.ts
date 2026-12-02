@@ -18,6 +18,14 @@ interface LedgerState {
 const memoryLedger = new Map<string, SessionStats>();
 const memoryDismissedLegacyKeys = new Set<string>();
 
+interface CachedDiskLedger {
+  ledgerPath: string;
+  mtimeMs: number;
+  size: number;
+  state: LedgerState;
+}
+let cachedDiskLedger: CachedDiskLedger | null = null;
+
 const VALID_TOOL_SOURCES = new Set<string>(['antigravity', 'claude', 'codex']);
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -59,8 +67,26 @@ function loadLedgerState(): LedgerState {
   }
 
   const ledgerPath = getSessionLedgerPath();
-  if (!fs.existsSync(ledgerPath)) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(ledgerPath);
+  } catch {
+    if (cachedDiskLedger?.ledgerPath === ledgerPath) {
+      cachedDiskLedger = null;
+    }
     return { sessions: new Map(), dismissedLegacyKeys: new Set() };
+  }
+
+  if (
+    cachedDiskLedger &&
+    cachedDiskLedger.ledgerPath === ledgerPath &&
+    cachedDiskLedger.mtimeMs === stat.mtimeMs &&
+    cachedDiskLedger.size === stat.size
+  ) {
+    return {
+      sessions: new Map(cachedDiskLedger.state.sessions),
+      dismissedLegacyKeys: new Set(cachedDiskLedger.state.dismissedLegacyKeys),
+    };
   }
 
   try {
@@ -98,6 +124,15 @@ function loadLedgerState(): LedgerState {
         }
       }
     }
+    cachedDiskLedger = {
+      ledgerPath,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      state: {
+        sessions: new Map(sessions),
+        dismissedLegacyKeys: new Set(dismissedLegacyKeys),
+      },
+    };
     return { sessions, dismissedLegacyKeys };
   } catch {
     return { sessions: new Map(), dismissedLegacyKeys: new Set() };
@@ -140,6 +175,20 @@ function saveLedgerState(state: LedgerState): void {
       } catch {
         // ignore cleanup error
       }
+    }
+    try {
+      const nextStat = fs.statSync(ledgerPath);
+      cachedDiskLedger = {
+        ledgerPath,
+        mtimeMs: nextStat.mtimeMs,
+        size: nextStat.size,
+        state: {
+          sessions: new Map(state.sessions),
+          dismissedLegacyKeys: new Set(state.dismissedLegacyKeys),
+        },
+      };
+    } catch {
+      cachedDiskLedger = null;
     }
   } catch {
     // Ignore write errors in read-only environments
@@ -271,21 +320,59 @@ function collectOrchestratorAnnotations(
   return map;
 }
 
+function turnExactCostFingerprint(t: SessionStats['turnHistory'][number]): string {
+  return `${t.timestamp}|${t.normalizedModel}|${t.inputTokens}|${t.outputTokens}|${t.cacheReadTokens}|${t.cacheWriteTokens}|${t.subagentId || ''}`;
+}
+
 function preserveLedgerTurnAnnotations(
   live: SessionStats,
-  prev: SessionStats | undefined
+  prev: SessionStats | undefined,
+  options: { preserveOrchestrator?: boolean } = {}
 ): SessionStats {
   if (!prev || !Array.isArray(prev.turnHistory) || prev.turnHistory.length === 0) return live;
-  const annotations = collectOrchestratorAnnotations(prev.turnHistory);
-  if (annotations.size === 0) return live;
+  const annotations = options.preserveOrchestrator
+    ? collectOrchestratorAnnotations(prev.turnHistory)
+    : new Map<string, OrchestratorAnnotation>();
+  const lockRecordedCosts = process.env.BURNRATE_RECALCULATE_COSTS !== '1';
+  const recordedCostMap = new Map<string, { costUSD: number; cacheSavingsUSD: number }>();
+  if (lockRecordedCosts) {
+    for (const pt of prev.turnHistory) {
+      if (!pt.estimated && pt.timestamp && Number.isFinite(pt.costUSD) && pt.costUSD > 0) {
+        recordedCostMap.set(turnExactCostFingerprint(pt), {
+          costUSD: pt.costUSD,
+          cacheSavingsUSD: pt.cacheSavingsUSD,
+        });
+      }
+    }
+  }
+  if (annotations.size === 0 && recordedCostMap.size === 0) return live;
 
   let changed = false;
   const updatedTurns = live.turnHistory.map((t) => {
-    if (t.orchestratorModel) return t;
-    const ann = annotations.get(turnSignature(t));
-    if (!ann) return t;
-    changed = true;
-    return { ...t, ...ann };
+    let next = t;
+    if (!next.orchestratorModel) {
+      const ann = annotations.get(turnSignature(next));
+      if (ann) {
+        changed = true;
+        next = { ...next, ...ann };
+      }
+    }
+    if (lockRecordedCosts && !next.estimated && next.timestamp) {
+      const prevCost = recordedCostMap.get(turnExactCostFingerprint(next));
+      if (
+        prevCost &&
+        (Math.abs(prevCost.costUSD - next.costUSD) > 1e-9 ||
+          Math.abs(prevCost.cacheSavingsUSD - next.cacheSavingsUSD) > 1e-9)
+      ) {
+        changed = true;
+        next = {
+          ...next,
+          costUSD: prevCost.costUSD,
+          cacheSavingsUSD: prevCost.cacheSavingsUSD,
+        };
+      }
+    }
+    return next;
   });
 
   if (!changed) return live;
@@ -357,6 +444,7 @@ function hasSessionChanged(prev: SessionStats | undefined, next: SessionStats): 
   if (Math.abs(prev.cacheSavingsUSD - next.cacheSavingsUSD) > 1e-6) return true;
   if (prev.lastActiveAt !== next.lastActiveAt) return true;
   if (prev.sessionTitle !== next.sessionTitle) return true;
+  if ((prev.forkedFromId || '') !== (next.forkedFromId || '')) return true;
   if (prev.workspace !== next.workspace) return true;
   if (prev.primaryModelLabel !== next.primaryModelLabel) return true;
   if (prev.turnHistory.length !== next.turnHistory.length) return true;
@@ -558,18 +646,29 @@ export function reconcileSessionLedger(params: {
   // 2. Archive orphaned deleted sessions (e.g. Antigravity brain/ left behind after conversation DB removal)
   for (const [key, orphan] of orphanMap.entries()) {
     const prev = ledger.get(key);
-    const merged = mergeOrphanedSession(
-      prev,
-      preserveLedgerTurnAnnotations(mergePreservedEphemeralTurns(orphan, prev), prev),
-      nowIso
+    const withPreserved = preserveLedgerTurnAnnotations(
+      mergePreservedEphemeralTurns(orphan, prev),
+      prev
     );
+    if (
+      withPreserved.turns === 0 &&
+      withPreserved.totalTokens === 0 &&
+      withPreserved.turnHistory.length === 0 &&
+      (!prev || (prev.turns === 0 && prev.totalTokens === 0 && prev.turnHistory.length === 0))
+    ) {
+      if (ledger.delete(key)) {
+        dirty = true;
+      }
+      continue;
+    }
+    const merged = mergeOrphanedSession(prev, withPreserved, nowIso);
     if (hasSessionChanged(prev, merged)) {
       ledger.set(key, merged);
       dirty = true;
     }
   }
 
-  // 3. Mark previously recorded sessions that disappeared from disk as deleted
+  // 3. Mark previously recorded sessions that disappeared from disk as deleted (or drop unused 0-turn empty chats)
   for (const [key, prev] of ledger.entries()) {
     if (liveMap.has(key) || orphanMap.has(key)) continue;
     const toolRootExists =
@@ -581,6 +680,11 @@ export function reconcileSessionLedger(params: {
     if (!toolRootExists) continue;
 
     if (!prev.deleted) {
+      if (prev.turns === 0 && prev.totalTokens === 0 && prev.turnHistory.length === 0) {
+        ledger.delete(key);
+        dirty = true;
+        continue;
+      }
       ledger.set(key, {
         ...prev,
         deleted: true,
@@ -721,10 +825,14 @@ export function recordTurnOrchestratorAnnotations(
   const existing = ledgerState.sessions.get(key);
   if (!existing || annotatedTurns.length === 0) return false;
 
-  const updated = preserveLedgerTurnAnnotations(existing, {
-    ...existing,
-    turnHistory: annotatedTurns,
-  });
+  const updated = preserveLedgerTurnAnnotations(
+    existing,
+    {
+      ...existing,
+      turnHistory: annotatedTurns,
+    },
+    { preserveOrchestrator: true }
+  );
   if (!hasSessionChanged(existing, updated)) return false;
 
   ledgerState.sessions.set(key, updated);
@@ -733,7 +841,9 @@ export function recordTurnOrchestratorAnnotations(
 }
 
 function mergeTwoSessions(existing: SessionStats, incoming: SessionStats): SessionStats {
-  const enrichedExisting = preserveLedgerTurnAnnotations(existing, incoming);
+  const enrichedExisting = preserveLedgerTurnAnnotations(existing, incoming, {
+    preserveOrchestrator: true,
+  });
   const existingSigs = new Set(enrichedExisting.turnHistory.map(turnSignature));
   const extraTurns: SessionStats['turnHistory'] = [];
   for (const t of incoming.turnHistory) {
@@ -769,6 +879,86 @@ export function exportSessionLedgerSnapshot(): SessionLedgerFile {
   };
 }
 
+function sanitizeImportedTurn(raw: unknown): SessionStats['turnHistory'][number] | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const t = raw as Record<string, unknown>;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+  if (typeof t.timestamp !== 'string' || typeof t.normalizedModel !== 'string') return null;
+  const clean: SessionStats['turnHistory'][number] = {
+    timestamp: t.timestamp,
+    model: typeof t.model === 'string' ? t.model : t.normalizedModel,
+    normalizedModel: t.normalizedModel,
+    modelLabel: typeof t.modelLabel === 'string' ? t.modelLabel : t.normalizedModel,
+    inputTokens: num(t.inputTokens),
+    outputTokens: num(t.outputTokens),
+    cacheReadTokens: num(t.cacheReadTokens),
+    cacheWriteTokens: num(t.cacheWriteTokens),
+    totalTokens: num(t.totalTokens),
+    costUSD: num(t.costUSD),
+    cacheSavingsUSD: num(t.cacheSavingsUSD),
+    estimated: Boolean(t.estimated),
+  };
+  if (typeof t.orchestratorModel === 'string' && t.orchestratorModel) {
+    clean.orchestratorModel = t.orchestratorModel;
+  }
+  if (typeof t.orchestratorLabel === 'string' && t.orchestratorLabel) {
+    clean.orchestratorLabel = t.orchestratorLabel;
+  }
+  if (t.orchestratorRole === 'planner' || t.orchestratorRole === 'executor') {
+    clean.orchestratorRole = t.orchestratorRole;
+  }
+  if (typeof t.subagentId === 'string' && t.subagentId) clean.subagentId = t.subagentId;
+  if (typeof t.subagentName === 'string' && t.subagentName) clean.subagentName = t.subagentName;
+  if (typeof t.subagentTitle === 'string' && t.subagentTitle) clean.subagentTitle = t.subagentTitle;
+  return clean;
+}
+
+function sanitizeImportedSession(val: SessionStats, nowIso: string): SessionStats | null {
+  if (
+    val.turns === 0 &&
+    val.totalTokens === 0 &&
+    val.turnHistory.length === 0 &&
+    !val.untrackedHistory
+  ) {
+    return null;
+  }
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+  const cleanTurns = val.turnHistory
+    .map(sanitizeImportedTurn)
+    .filter((t): t is SessionStats['turnHistory'][number] => t !== null);
+  const clean: SessionStats = {
+    sessionId: val.sessionId.trim(),
+    sessionTitle: typeof val.sessionTitle === 'string' ? val.sessionTitle : val.sessionId,
+    source: val.source,
+    workspace: typeof val.workspace === 'string' ? val.workspace : 'Global / CLI',
+    workspaceName: typeof val.workspaceName === 'string' ? val.workspaceName : 'Global / CLI',
+    filePath: typeof val.filePath === 'string' ? val.filePath : '',
+    startedAt: typeof val.startedAt === 'string' ? val.startedAt : nowIso,
+    lastActiveAt: typeof val.lastActiveAt === 'string' ? val.lastActiveAt : nowIso,
+    primaryModel: typeof val.primaryModel === 'string' ? val.primaryModel : 'unknown',
+    primaryModelLabel: typeof val.primaryModelLabel === 'string' ? val.primaryModelLabel : 'Unknown',
+    turns: num(val.turns),
+    inputTokens: num(val.inputTokens),
+    outputTokens: num(val.outputTokens),
+    cacheReadTokens: num(val.cacheReadTokens),
+    cacheWriteTokens: num(val.cacheWriteTokens),
+    totalTokens: num(val.totalTokens),
+    costUSD: num(val.costUSD),
+    cacheSavingsUSD: num(val.cacheSavingsUSD),
+    estimatedTurns: num(val.estimatedTurns),
+    turnHistory: cleanTurns,
+    deleted: true,
+    deletedAt: typeof val.deletedAt === 'string' && val.deletedAt ? val.deletedAt : val.lastActiveAt || nowIso,
+  };
+  if (typeof val.forkedFromId === 'string' && val.forkedFromId.trim()) {
+    clean.forkedFromId = val.forkedFromId.trim();
+  }
+  if (val.untrackedHistory) {
+    clean.untrackedHistory = true;
+  }
+  return clean;
+}
+
 export function importSessionLedgerSnapshot(
   raw: unknown,
   mode: 'merge' | 'replace' = 'merge',
@@ -789,15 +979,11 @@ export function importSessionLedgerSnapshot(
 
   const nowIso = fallbackArchiveIso || new Date().toISOString();
   const validIncoming = new Map<string, SessionStats>();
-  for (const val of Object.values(parsed.sessions)) {
-    if (!isValidLedgerSession(val)) continue;
-    const key = getSessionKey(val.source, val.sessionId);
-    // Mark imported entries as archived until live disk reconciliation confirms active files on this PC
-    const normalized: SessionStats = {
-      ...structuredClone(val),
-      deleted: true,
-      deletedAt: val.deletedAt || val.lastActiveAt || nowIso,
-    };
+  for (const [rawKey, val] of Object.entries(parsed.sessions)) {
+    if (RESERVED_KEYS.has(rawKey) || !isValidLedgerSession(val)) continue;
+    const normalized = sanitizeImportedSession(val, nowIso);
+    if (!normalized) continue;
+    const key = getSessionKey(normalized.source, normalized.sessionId);
     validIncoming.set(key, normalized);
   }
 

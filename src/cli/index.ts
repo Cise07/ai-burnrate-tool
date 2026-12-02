@@ -6,7 +6,7 @@ import { Command } from 'commander';
 import open from 'open';
 import pc from 'picocolors';
 import QRCode from 'qrcode';
-import { filterSessions, type TimeRange, type ToolFilter } from '../core/analytics.js';
+import { filterSessions, getCurrentMonthKey, isValidMonthKey, type TimeRange, type ToolFilter } from '../core/analytics.js';
 import { exportBackupToFile, importBackupFromFile } from '../core/backup.js';
 import { resolveNpmUpdateSpec, runGlobalNpmCommand } from '../core/cli-security.js';
 import { installAutoArchiveHooks, uninstallAutoArchiveHooks } from '../core/hooks.js';
@@ -98,7 +98,7 @@ program
   .option('--cli', 'Print the usage report in ANSI tables in the terminal and exit immediately', false)
   .option('--eur', 'Display costs in EUR (€) instead of USD ($) in Web UI and --cli mode', false)
   .option('--tool <tool>', 'Filter Web UI and --cli report by tool (all, antigravity, claude, codex)', 'all')
-  .option('--range <range>', 'Filter Web UI and --cli report by time range (24h, 7d, 30d, all)', 'all')
+  .option('--range <range>', 'Filter Web UI and --cli report by time range (month, YYYY-MM, 24h, 7d, 30d, all)', 'all')
   .option('--json', 'Print --cli report as JSON instead of ANSI tables', false)
   .option('--no-open', 'Start the live server and file watcher without automatically opening the browser')
   .option('--no-lan', 'Bind dashboard server strictly to 127.0.0.1 and disable mDNS/QR LAN exposure')
@@ -171,7 +171,7 @@ const opts = program.opts<{
 }>();
 
 const VALID_TOOLS: ReadonlySet<string> = new Set(['all', 'antigravity', 'claude', 'codex']);
-const VALID_RANGES: ReadonlySet<string> = new Set(['24h', '7d', '30d', 'all']);
+const VALID_RANGES: ReadonlySet<string> = new Set(['month', '24h', '7d', '30d', 'all']);
 
 async function readStdinJsonWithTimeout(timeoutMs = 150): Promise<Record<string, any> | null> {
   if (process.stdin.isTTY) return null;
@@ -506,14 +506,22 @@ async function main() {
   }
 
   const toolFilter = String(opts.tool || 'all').toLowerCase();
-  const timeRange = String(opts.range || 'all').toLowerCase();
+  const rawRange = String(opts.range || 'all').trim().toLowerCase();
+  let timeRange: TimeRange;
+  let cliMonthKey: string | undefined;
 
   if (!VALID_TOOLS.has(toolFilter)) {
     console.error(pc.red(`Invalid --tool "${opts.tool}". Expected: all, antigravity, claude, or codex.`));
     process.exit(1);
   }
-  if (!VALID_RANGES.has(timeRange)) {
-    console.error(pc.red(`Invalid --range "${opts.range}". Expected: 24h, 7d, 30d, or all.`));
+  if (isValidMonthKey(rawRange)) {
+    timeRange = 'month';
+    cliMonthKey = rawRange;
+  } else if (VALID_RANGES.has(rawRange)) {
+    timeRange = rawRange as TimeRange;
+    if (timeRange === 'month') cliMonthKey = getCurrentMonthKey();
+  } else {
+    console.error(pc.red(`Invalid --range "${opts.range}". Expected: month, YYYY-MM, 24h, 7d, 30d, or all.`));
     process.exit(1);
   }
 
@@ -569,7 +577,8 @@ async function main() {
     printCliReport(cliSnapshot, {
       currency: opts.eur ? 'EUR' : 'USD',
       toolFilter: toolFilter as ToolFilter,
-      timeRange: timeRange as TimeRange,
+      timeRange,
+      monthKey: cliMonthKey,
       json: Boolean(opts.json),
     });
     process.exit(0);
@@ -590,8 +599,12 @@ async function main() {
     urlParams.set('tool', launchDefaults.toolFilter);
   }
   if (program.getOptionValueSource('range') === 'cli') {
-    launchDefaults.timeRange = timeRange as TimeRange;
+    launchDefaults.timeRange = timeRange;
     urlParams.set('range', launchDefaults.timeRange);
+    if (cliMonthKey) {
+      launchDefaults.monthKey = cliMonthKey;
+      urlParams.set('month', cliMonthKey);
+    }
   }
 
   const localOnly = opts.lan === false || process.env.BURNRATE_NO_LAN === '1';
@@ -611,7 +624,7 @@ async function main() {
     console.log(
       `${pc.dim(`[${timeStr}]`)} ${pc.green('● SSE Sync')} ${pc.dim('←')} ${pc.cyan(changedPath)}`
     );
-  });
+  }, snapshot);
 
   // Periodic background pricing check (ETag 304 -> zero bytes when unchanged)
   const pricingRefreshInterval = setInterval(() => {

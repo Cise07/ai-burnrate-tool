@@ -358,7 +358,10 @@ export function QuotaEstimateSection({
   const loadDiagnostics = async (force = false) => {
     setDiagLoading(true);
     try {
-      const res = await fetch(`/api/quota/debug${force ? '?force=1' : ''}`);
+      const res = await fetch('/api/quota/debug', {
+        method: force ? 'POST' : 'GET',
+        ...(force ? { headers: { 'X-Burnrate-Client': '1' } } : {}),
+      });
       if (res.ok) {
         const data = (await res.json()) as { entries?: QuotaDebugEntry[] };
         if (Array.isArray(data.entries)) setDiagEntries(data.entries);

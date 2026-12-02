@@ -425,6 +425,7 @@
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     overflow-x: clip;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 
   ::selection {
@@ -557,7 +558,7 @@
    ========================================================================== */
 .scroll-progress-bar {
   position: fixed;
-  inset-block-start: 0;
+  inset-block-start: env(safe-area-inset-top, 0px);
   inset-inline: 0;
   block-size: 2.5px;
   z-index: 60;
@@ -584,7 +585,10 @@
   position: sticky;
   inset-block-start: 0;
   z-index: 40;
-  padding: 0.65rem clamp(0.75rem, 2vw, 1.5rem) 0;
+  padding: calc(0.65rem + env(safe-area-inset-top, 0px))
+    calc(clamp(0.75rem, 2vw, 1.5rem) + env(safe-area-inset-right, 0px))
+    0
+    calc(clamp(0.75rem, 2vw, 1.5rem) + env(safe-area-inset-left, 0px));
   pointer-events: none;
 }
 
@@ -775,6 +779,28 @@ dialog.dash-dialog::backdrop {
   -webkit-backdrop-filter: blur(3px);
   overflow: hidden;
   overscroll-behavior: contain;
+}
+
+@media (display-mode: standalone) {
+  :root {
+    --pwa-top-clearance: calc(env(safe-area-inset-top, 0px) + 2.15rem);
+    --pwa-bottom-clearance: calc(env(safe-area-inset-bottom, 0px) + 0.75rem);
+  }
+
+  .dash-header {
+    padding-top: var(--pwa-top-clearance);
+  }
+
+  dialog.dash-dialog,
+  dialog.dash-dialog:modal {
+    inset-block-start: var(--pwa-top-clearance);
+    inset-block-end: var(--pwa-bottom-clearance);
+    max-height: min(
+      calc(100dvh - var(--pwa-top-clearance) - var(--pwa-bottom-clearance)),
+      840px
+    );
+    margin: auto;
+  }
 }
 
 @media (prefers-reduced-transparency: reduce) {

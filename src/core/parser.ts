@@ -51,8 +51,11 @@ interface AntigravityMetadata {
   workspaces: Map<string, string>;
   parentIds: Map<string, string>;
   agentNames: Map<string, string>;
+  stepCounts: Map<string, number>;
+  lastModifiedTimes: Map<string, string>;
   appStores: Map<string, AntigravityAppStore>;
   allActiveConversationFileIds: Set<string>;
+  activeConversationFiles: Map<string, string>;
   staleSummaries: Map<string, StaleSummaryRecord>;
 }
 
@@ -101,8 +104,11 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
   const workspaces = new Map<string, string>();
   const parentIds = new Map<string, string>();
   const agentNames = new Map<string, string>();
+  const stepCounts = new Map<string, number>();
+  const lastModifiedTimes = new Map<string, string>();
   const appStores = new Map<string, AntigravityAppStore>();
   const allActiveConversationFileIds = new Set<string>();
+  const activeConversationFiles = new Map<string, string>();
   const staleSummaries = new Map<string, StaleSummaryRecord>();
 
   let DatabaseSync: any = null;
@@ -137,8 +143,12 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
           if (!entry.isFile()) continue;
           const match = entry.name.match(/^([^.]+)\.(?:db|pb)$/i);
           if (match && match[1]) {
-            store.conversationFileIds.add(match[1]);
-            allActiveConversationFileIds.add(match[1]);
+            const id = match[1];
+            store.conversationFileIds.add(id);
+            allActiveConversationFileIds.add(id);
+            if (!activeConversationFiles.has(id)) {
+              activeConversationFiles.set(id, path.join(convDir, entry.name));
+            }
           }
         }
       } catch {
@@ -194,7 +204,14 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
           if (parentId && parentId !== id && !parentIds.has(id)) {
             parentIds.set(id, parentId);
           }
+          const normalizedModTs = normalizeIsoTimestamp(row.last_modified_time);
+          if (normalizedModTs && !lastModifiedTimes.has(id)) {
+            lastModifiedTimes.set(id, normalizedModTs);
+          }
           const stepCount = Number(row.step_count ?? 0);
+          if (stepCount > (stepCounts.get(id) ?? 0)) {
+            stepCounts.set(id, stepCount);
+          }
           if (
             store.hasConversationsDir &&
             !store.conversationFileIds.has(id) &&
@@ -206,7 +223,7 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
               title: title || id,
               stepCount,
               workspace: wsPath || 'Global / CLI',
-              lastModifiedTime: normalizeIsoTimestamp(row.last_modified_time),
+              lastModifiedTime: normalizedModTs,
             });
           }
         }
@@ -240,7 +257,115 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
     }
   }
 
-  return { titles, workspaces, parentIds, agentNames, appStores, allActiveConversationFileIds, staleSummaries };
+  return {
+    titles,
+    workspaces,
+    parentIds,
+    agentNames,
+    stepCounts,
+    lastModifiedTimes,
+    appStores,
+    allActiveConversationFileIds,
+    activeConversationFiles,
+    staleSummaries,
+  };
+}
+
+interface AntigravityConvFileInspection {
+  workspace: string | null;
+  forkedFromId: string | null;
+}
+
+const antigravityConvFileCache = new Map<
+  string,
+  { mtimeMs: number; size: number; info: AntigravityConvFileInspection }
+>();
+
+function inspectAntigravityConvFile(
+  convFilePath: string,
+  stat?: fs.Stats
+): AntigravityConvFileInspection {
+  let resolvedStat = stat;
+  if (!resolvedStat) {
+    try {
+      resolvedStat = fs.statSync(convFilePath);
+    } catch {
+      return { workspace: null, forkedFromId: null };
+    }
+  }
+
+  const cached = antigravityConvFileCache.get(convFilePath);
+  if (cached && cached.mtimeMs === resolvedStat.mtimeMs && cached.size === resolvedStat.size) {
+    return cached.info;
+  }
+
+  const parseUriFromBuffer = (buf: Buffer): string | null => {
+    const str = buf.toString('utf8');
+    const match = str.match(/file:\/\/\/[^\x00-\x1f"'\s<>]+/i);
+    if (!match) return null;
+    try {
+      return fileURLToPath(match[0]);
+    } catch {
+      const decoded = decodeURIComponent(match[0].replace(/^file:\/+/i, ''));
+      return /^[a-z]:/i.test(decoded) ? decoded : `/${decoded}`;
+    }
+  };
+
+  let workspace: string | null = null;
+  let forkedFromId: string | null = null;
+
+  if (convFilePath.toLowerCase().endsWith('.db')) {
+    let db: any = null;
+    try {
+      const { DatabaseSync } = require('node:sqlite');
+      db = new DatabaseSync(convFilePath, { readOnly: true });
+      const metaRow = db.prepare('SELECT data FROM trajectory_metadata_blob LIMIT 1').get() as
+        | { data?: Uint8Array | Buffer }
+        | undefined;
+      if (metaRow?.data) {
+        workspace = parseUriFromBuffer(Buffer.from(metaRow.data));
+      }
+      const parentRefRow = db.prepare('SELECT data FROM parent_references LIMIT 1').get() as
+        | { data?: Uint8Array | Buffer }
+        | undefined;
+      if (parentRefRow?.data) {
+        const refStr = Buffer.from(parentRefRow.data).toString('utf8');
+        const uuids = refStr.match(
+          /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+        );
+        forkedFromId = uuids && uuids.length > 0 ? uuids[uuids.length - 1] : 'parent';
+      }
+    } catch {
+      // Ignore locked or unreadable SQLite conversation file
+    } finally {
+      try {
+        db?.close?.();
+      } catch {
+        // ignore close error
+      }
+    }
+  } else {
+    try {
+      if (resolvedStat.size > 0 && resolvedStat.size <= 512 * 1024) {
+        const buf = fs.readFileSync(convFilePath);
+        workspace = parseUriFromBuffer(buf);
+        const forkMatch = buf.toString('utf8').match(/forked_from[:=]([A-Za-z0-9._-]{4,64})/i);
+        if (forkMatch && forkMatch[1]) {
+          forkedFromId = forkMatch[1];
+        }
+      }
+    } catch {
+      // ignore read error
+    }
+  }
+
+  const info: AntigravityConvFileInspection = { workspace, forkedFromId };
+  antigravityConvFileCache.set(convFilePath, {
+    mtimeMs: resolvedStat.mtimeMs,
+    size: resolvedStat.size,
+    info,
+  });
+  return info;
 }
 
 function collectLegacyDeletedSessions(
@@ -530,14 +655,123 @@ interface CodexMetadata {
   workspaces: Map<string, string>;
 }
 
+interface AntigravityResumeState {
+  ino: number;
+  birthtimeMs: number;
+  pricingRef: PricingConfig;
+  lastUserInputByteOffset: number;
+  lastUserInputPrefix: string;
+  lastSegmentStartTurnIndex: number;
+  currentModel: string;
+  workspace: string | null;
+  lastUserPromptChars: number;
+  firstUserTitle: string;
+  explicitSettingOrch: OrchestratorDescriptor | null;
+  startedAt: string;
+  lastActiveAt: string;
+  lastSeenTimestamp: string;
+  trailingSegmentTurnCount: number;
+  trailingPlannerEditedWorkspace: boolean;
+}
+
 interface CachedFileEntry {
   mtimeMs: number;
   size: number;
   session: SessionStats | null;
   codexRelation?: CodexThreadRelation | null;
+  antigravityResume?: AntigravityResumeState;
 }
 
 const fileCache = new Map<string, CachedFileEntry>();
+
+const STREAM_CHUNK_BYTES = 64 * 1024;
+
+function forEachJsonLine(
+  filePath: string,
+  startOffset: number,
+  onLine: (line: string, lineByteOffset: number) => void | false
+): boolean {
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, 'r');
+  } catch {
+    return false;
+  }
+
+  try {
+    const readBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let pos = Math.max(0, startOffset);
+    let carry: Buffer = Buffer.alloc(0);
+    let carryOffset = pos;
+
+    while (true) {
+      const bytesRead = fs.readSync(fd, readBuf, 0, STREAM_CHUNK_BYTES, pos);
+      if (bytesRead <= 0) break;
+
+      const chunk = bytesRead === STREAM_CHUNK_BYTES ? readBuf : readBuf.subarray(0, bytesRead);
+      let sliceStart = 0;
+
+      while (sliceStart < bytesRead) {
+        const nlIdx = chunk.indexOf(0x0a, sliceStart);
+        if (nlIdx === -1) break;
+
+        let lineBuf: Buffer;
+        let lineStartOffset: number;
+        if (carry.length > 0) {
+          const piece = chunk.subarray(sliceStart, nlIdx);
+          lineBuf = Buffer.concat([carry, piece]);
+          lineStartOffset = carryOffset;
+          carry = Buffer.alloc(0);
+        } else {
+          lineBuf = chunk.subarray(sliceStart, nlIdx);
+          lineStartOffset = pos + sliceStart;
+        }
+
+        const trimmedEnd =
+          lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+            ? lineBuf.length - 1
+            : lineBuf.length;
+        if (trimmedEnd > 0) {
+          if (onLine(lineBuf.toString('utf-8', 0, trimmedEnd), lineStartOffset) === false) {
+            return true;
+          }
+        }
+
+        sliceStart = nlIdx + 1;
+      }
+
+      if (sliceStart < bytesRead) {
+        const tail = Buffer.from(chunk.subarray(sliceStart, bytesRead));
+        if (carry.length > 0) {
+          carry = Buffer.concat([carry, tail]);
+        } else {
+          carry = tail;
+          carryOffset = pos + sliceStart;
+        }
+      }
+
+      pos += bytesRead;
+    }
+
+    if (carry.length > 0) {
+      const trimmedEnd =
+        carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
+      if (trimmedEnd > 0) {
+        onLine(carry.toString('utf-8', 0, trimmedEnd), carryOffset);
+      }
+    }
+
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close errors
+    }
+  }
+}
 
 export function getWatchRoots(): {
   geminiDir: string;
@@ -578,6 +812,7 @@ function shouldSkipJsonlFile(filePath: string, source: ToolSource): boolean {
   const base = path.basename(normalized);
 
   if (source === 'antigravity') {
+    if (base === 'history.jsonl') return true;
     if (base === 'transcript_full.jsonl') {
       // Allow fallback to transcript_full.jsonl only if sibling transcript.jsonl is missing
       const siblingCompact = path.join(path.dirname(filePath), 'transcript.jsonl');
@@ -598,6 +833,43 @@ function shouldSkipJsonlFile(filePath: string, source: ToolSource): boolean {
   return false;
 }
 
+const SKIP_SCAN_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.user_uploaded',
+  'chunks',
+  'cache',
+  'paste-cache',
+  'downloads',
+  'steps',
+  'tasks',
+  'builtin',
+  'mcp',
+  'plugin_data',
+  'sidecar_data',
+  'scratch',
+  'crashes',
+  'daemon',
+  'annotations',
+  'bin',
+  'lib',
+  'presence',
+  'plugins',
+  'file-history',
+  'debug',
+  'todos',
+  'shell-snapshots',
+  'ide',
+  'statsig',
+  'session-env',
+  'backups',
+  'skills',
+  'implicit',
+  'browser_recordings',
+  'code_tracker',
+  'knowledge',
+]);
+
 function collectJsonlFiles(dirPath: string, source: ToolSource, results: string[] = []): string[] {
   if (!fs.existsSync(dirPath)) return results;
   let entries: fs.Dirent[];
@@ -611,7 +883,7 @@ function collectJsonlFiles(dirPath: string, source: ToolSource, results: string[
     const fullPath = path.join(dirPath, entry.name);
     if (entry.isDirectory()) {
       const lower = entry.name.toLowerCase();
-      if (lower === 'node_modules' || lower === '.git' || lower === 'chunks' || lower === 'cache' || lower === 'downloads') {
+      if (SKIP_SCAN_DIRS.has(lower)) {
         continue;
       }
       collectJsonlFiles(fullPath, source, results);
@@ -699,58 +971,210 @@ function getAntigravityToolCallName(tc: any): string {
   );
 }
 
+function isAntigravityExecutorModel(rawModel: string | undefined | null): boolean {
+  return Boolean(rawModel && /\bhydrogen\b/i.test(rawModel));
+}
+
+function doesAntigravityToolCallMutateWorkspace(tc: any): boolean {
+  const name = getAntigravityToolCallName(tc);
+  if (name !== 'edit_file' && name !== 'write_file' && name !== 'multi_edit') return false;
+  const args = tc?.args || tc?.arguments || {};
+  const rawPath = typeof args.Path === 'string' ? args.Path.replace(/\\/g, '/').toLowerCase() : '';
+  if (rawPath && rawPath.includes('/.gemini/')) return false;
+  return true;
+}
+
+const AGY_FAST_GENERIC_HEAD_RE =
+  /^\{"step_index":\d+,"source":"[^"]+","type":"GENERIC","status":"[^"]+","created_at":"([^"]+)"/;
+
 function parseAntigravityFile(
   filePath: string,
   stat: fs.Stats,
   pricing: PricingConfig,
   antigravityTitles?: Map<string, string>,
-  antigravityWorkspaces?: Map<string, string>
-): SessionStats | null {
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, 'utf-8');
-  } catch {
-    return null;
-  }
-
-  const lines = content.split(/\r?\n/);
+  antigravityWorkspaces?: Map<string, string>,
+  cachedEntry?: CachedFileEntry
+): { session: SessionStats | null; resume?: AntigravityResumeState } {
   const sessionId = extractAntigravitySessionId(filePath);
-  let currentModel = 'Gemini 4 Argon';
-  let workspace: string | null = null;
-  let lastUserPromptChars = 0;
-  let firstUserTitle = '';
-  let activeOrchestrator: OrchestratorDescriptor | null = null;
-  let orchestratorPhase: 'planner' | 'executor' | null = null;
-  let pendingPromptTurnIndices: number[] = [];
+  const fileFallbackIso = new Date(stat.birthtimeMs || stat.mtimeMs).toISOString();
 
-  const turnHistory: UsageTurn[] = [];
-  let startedAt = '';
-  let lastActiveAt = '';
+  const prevResume = cachedEntry?.antigravityResume;
+  const canResume = Boolean(
+    cachedEntry &&
+      cachedEntry.session &&
+      prevResume &&
+      prevResume.ino === stat.ino &&
+      prevResume.birthtimeMs === stat.birthtimeMs &&
+      prevResume.pricingRef === pricing &&
+      stat.size > cachedEntry.size &&
+      prevResume.lastUserInputByteOffset > 0 &&
+      prevResume.lastUserInputByteOffset <= stat.size &&
+      prevResume.lastUserInputPrefix.length > 0 &&
+      prevResume.lastSegmentStartTurnIndex >= 0 &&
+      prevResume.lastSegmentStartTurnIndex <= cachedEntry.session.turnHistory.length
+  );
 
-  for (const rawLine of lines) {
+  let currentModel = canResume ? prevResume!.currentModel : 'Gemini 4 Argon';
+  let workspace: string | null = canResume ? prevResume!.workspace : null;
+  let lastUserPromptChars = canResume ? prevResume!.lastUserPromptChars : 0;
+  let firstUserTitle = canResume ? prevResume!.firstUserTitle : '';
+  let explicitSettingOrch: OrchestratorDescriptor | null = canResume
+    ? prevResume!.explicitSettingOrch
+    : null;
+  let segmentTurnIndices: number[] = [];
+  let segmentSawPlanSignal = false;
+  let segmentPlannerEditedWorkspace = false;
+
+  const turnHistory: UsageTurn[] = canResume
+    ? cachedEntry!.session!.turnHistory.slice(0, prevResume!.lastSegmentStartTurnIndex)
+    : [];
+  let startedAt = canResume ? prevResume!.startedAt : '';
+  let lastActiveAt = canResume ? prevResume!.lastActiveAt : '';
+  let lastSeenTimestamp = canResume ? prevResume!.lastSeenTimestamp : '';
+
+  let lastUserInputByteOffset = canResume ? prevResume!.lastUserInputByteOffset : 0;
+  let lastUserInputPrefix = canResume ? prevResume!.lastUserInputPrefix : '';
+  let lastSegmentStartTurnIndex = canResume ? prevResume!.lastSegmentStartTurnIndex : 0;
+  let checkpointModel = currentModel;
+  let checkpointWorkspace = workspace;
+  let checkpointLastUserPromptChars = lastUserPromptChars;
+  let checkpointFirstUserTitle = firstUserTitle;
+  let checkpointExplicitSettingOrch = explicitSettingOrch;
+  let checkpointStartedAt = startedAt;
+  let checkpointLastActiveAt = lastActiveAt;
+  let checkpointLastSeenTimestamp = lastSeenTimestamp;
+
+  const finalizePromptSegment = () => {
+    if (segmentTurnIndices.length === 0) {
+      segmentSawPlanSignal = false;
+      segmentPlannerEditedWorkspace = false;
+      return;
+    }
+
+    const segTurns = segmentTurnIndices.map((idx) => turnHistory[idx]).filter(Boolean);
+    let plannerDesc: OrchestratorDescriptor | null = null;
+    for (const t of segTurns) {
+      if (!isAntigravityExecutorModel(t.model)) {
+        const candidate = inferOrchestratorFromPlannerModel(t.model);
+        if (candidate) {
+          plannerDesc = candidate;
+          break;
+        }
+      }
+    }
+
+    const hasHydrogenExecutor = segTurns.some((t) => isAntigravityExecutorModel(t.model));
+    const hasDistinctPostPlanExecutor =
+      segmentSawPlanSignal &&
+      plannerDesc !== null &&
+      segTurns.some((t) => t.normalizedModel !== plannerDesc!.plannerModelKey);
+
+    if (plannerDesc && (hasHydrogenExecutor || hasDistinctPostPlanExecutor)) {
+      for (const t of segTurns) {
+        const isExec =
+          isAntigravityExecutorModel(t.model) ||
+          t.normalizedModel !== plannerDesc.plannerModelKey;
+        t.orchestratorModel = plannerDesc.key;
+        t.orchestratorLabel = plannerDesc.label;
+        t.orchestratorRole = isExec ? 'executor' : 'planner';
+      }
+    } else if (explicitSettingOrch) {
+      const allMatchPlanner = segTurns.every(
+        (t) =>
+          !isAntigravityExecutorModel(t.model) &&
+          inferOrchestratorFromPlannerModel(t.model)?.plannerFamily ===
+            explicitSettingOrch!.plannerFamily
+      );
+      if (allMatchPlanner && !segmentPlannerEditedWorkspace) {
+        for (const t of segTurns) {
+          t.orchestratorModel = explicitSettingOrch.key;
+          t.orchestratorLabel = explicitSettingOrch.label;
+          t.orchestratorRole = 'planner';
+        }
+      } else {
+        explicitSettingOrch = null;
+      }
+    }
+
+    segmentTurnIndices = [];
+    segmentSawPlanSignal = false;
+    segmentPlannerEditedWorkspace = false;
+  };
+
+  let checkedFirstResumedLine = !canResume;
+  let resumeMismatch = false;
+  const startOffset = canResume ? prevResume!.lastUserInputByteOffset : 0;
+
+  const ok = forEachJsonLine(filePath, startOffset, (rawLine, lineByteOffset) => {
     const line = rawLine.trim();
-    if (!line.startsWith('{')) continue;
+    if (!line.startsWith('{')) return;
+
+    if (!checkedFirstResumedLine) {
+      checkedFirstResumedLine = true;
+      if (!line.startsWith(prevResume!.lastUserInputPrefix)) {
+        resumeMismatch = true;
+        return false;
+      }
+    }
+
+    // Fast-skip large GENERIC tool-output blobs without JSON.parse when workspace is known and no model fields appear
+    if (
+      workspace &&
+      line.charCodeAt(line.length - 1) === 0x7d &&
+      !line.includes('"input_tokens"') &&
+      !line.includes('"output_tokens"') &&
+      !line.includes('"thinking"') &&
+      !line.includes('"tool_calls"')
+    ) {
+      const genericHead = AGY_FAST_GENERIC_HEAD_RE.exec(line);
+      if (genericHead) {
+        const rawTs = genericHead[1] || '';
+        if (rawTs) lastSeenTimestamp = rawTs;
+        const timestamp: string = rawTs || lastSeenTimestamp || fileFallbackIso;
+        if (!startedAt || timestamp < startedAt) startedAt = timestamp;
+        if (!lastActiveAt || timestamp > lastActiveAt) lastActiveAt = timestamp;
+        return;
+      }
+    }
 
     let obj: Record<string, any>;
     try {
       obj = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
 
-    const timestamp: string =
-      typeof obj.created_at === 'string'
+    const prevStartedAt = startedAt;
+    const prevLastActiveAt = lastActiveAt;
+    const prevLastSeenTimestamp = lastSeenTimestamp;
+
+    const rawTs =
+      typeof obj.created_at === 'string' && obj.created_at
         ? obj.created_at
-        : typeof obj.timestamp === 'string'
+        : typeof obj.timestamp === 'string' && obj.timestamp
           ? obj.timestamp
-          : new Date(stat.mtimeMs).toISOString();
+          : '';
+    if (rawTs) lastSeenTimestamp = rawTs;
+    const timestamp: string = rawTs || lastSeenTimestamp || fileFallbackIso;
 
     if (!startedAt || timestamp < startedAt) startedAt = timestamp;
     if (!lastActiveAt || timestamp > lastActiveAt) lastActiveAt = timestamp;
 
     if (obj.type === 'USER_INPUT' && typeof obj.content === 'string') {
+      finalizePromptSegment();
+      lastUserInputByteOffset = lineByteOffset;
+      lastUserInputPrefix = line.slice(0, 96);
+      lastSegmentStartTurnIndex = turnHistory.length;
+      checkpointModel = currentModel;
+      checkpointWorkspace = workspace;
+      checkpointLastUserPromptChars = lastUserPromptChars;
+      checkpointFirstUserTitle = firstUserTitle;
+      checkpointExplicitSettingOrch = explicitSettingOrch;
+      checkpointStartedAt = prevStartedAt;
+      checkpointLastActiveAt = prevLastActiveAt;
+      checkpointLastSeenTimestamp = prevLastSeenTimestamp;
+
       lastUserPromptChars = obj.content.length;
-      pendingPromptTurnIndices = [];
       if (!firstUserTitle) {
         const candidateTitle = cleanChatTitle(obj.content);
         if (candidateTitle) firstUserTitle = candidateTitle;
@@ -758,16 +1182,7 @@ function parseAntigravityFile(
       const modelMatch = obj.content.match(/Model Selection`?\s+from\s+[^\r\n]+?\s+to\s+([^\r\n]+?)\.(?:\s|$)/i);
       if (modelMatch && modelMatch[1]) {
         currentModel = modelMatch[1].trim();
-        const explicitOrch = parseOrchestratorSettingModel(currentModel);
-        if (explicitOrch) {
-          activeOrchestrator = explicitOrch;
-          orchestratorPhase = 'planner';
-        } else {
-          activeOrchestrator = null;
-          orchestratorPhase = null;
-        }
-      } else if (activeOrchestrator) {
-        orchestratorPhase = 'planner';
+        explicitSettingOrch = parseOrchestratorSettingModel(currentModel);
       }
       const wsMatch = obj.content.match(/Command Working Directory:\s*([^\r\n<]+)/i);
       if (wsMatch && wsMatch[1]) {
@@ -780,10 +1195,7 @@ function parseAntigravityFile(
       typeof obj.content === 'string' &&
       obj.content.includes('[plan review]')
     ) {
-      pendingPromptTurnIndices = [];
-      if (activeOrchestrator) {
-        orchestratorPhase = 'planner';
-      }
+      segmentSawPlanSignal = true;
     }
 
     if (!workspace && Array.isArray(obj.tool_calls)) {
@@ -804,7 +1216,7 @@ function parseAntigravityFile(
     const isPlannerResponse = isAntigravityPlannerResponseObj(obj);
 
     if (!isPlannerResponse && obj.type === 'GENERIC') {
-      continue;
+      return;
     }
 
     if (isPlannerResponse) {
@@ -824,14 +1236,14 @@ function parseAntigravityFile(
           (typeof obj.content === 'string' ? obj.content : '') +
           (typeof obj.thinking === 'string' ? obj.thinking : '') +
           (Array.isArray(obj.tool_calls) ? JSON.stringify(obj.tool_calls) : '');
-        if (!outText) continue;
+        if (!outText) return;
         inputTokens = Math.max(250, Math.ceil(lastUserPromptChars / 4));
         outputTokens = estimateTokensFromText(outText);
         estimated = true;
       }
 
       const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
-      if (totalTokens <= 0) continue;
+      if (totalTokens <= 0) return;
 
       const turnModel =
         typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : currentModel;
@@ -849,15 +1261,18 @@ function parseAntigravityFile(
         pricing
       );
 
-      const callsExitPlanMode =
-        Array.isArray(obj.tool_calls) &&
-        obj.tool_calls.some((tc: any) => getAntigravityToolCallName(tc) === 'exit_plan_mode');
-
-      if (activeOrchestrator && orchestratorPhase === 'planner' && !callsExitPlanMode) {
-        const plannerCheck = inferOrchestratorFromPlannerModel(turnModel);
-        if (!plannerCheck || plannerCheck.plannerFamily !== activeOrchestrator.plannerFamily) {
-          activeOrchestrator = null;
-          orchestratorPhase = null;
+      if (Array.isArray(obj.tool_calls)) {
+        for (const tc of obj.tool_calls) {
+          const tcName = getAntigravityToolCallName(tc);
+          if (tcName === 'exit_plan_mode' || tcName === 'enter_plan_mode') {
+            segmentSawPlanSignal = true;
+          }
+          if (
+            !isAntigravityExecutorModel(turnModel) &&
+            doesAntigravityToolCallMutateWorkspace(tc)
+          ) {
+            segmentPlannerEditedWorkspace = true;
+          }
         }
       }
 
@@ -876,50 +1291,67 @@ function parseAntigravityFile(
         estimated,
       };
 
-      if (callsExitPlanMode) {
-        const resolvedOrch: OrchestratorDescriptor = inferOrchestratorFromPlannerModel(turnModel) ||
-          activeOrchestrator || {
-            key: 'orchestrator-carbon',
-            label: 'Orchestrator (Carbon)',
-            plannerFamily: 'carbon',
-            plannerModelKey: 'gemini-4-carbon',
-          };
-        activeOrchestrator = resolvedOrch;
-        for (const idx of pendingPromptTurnIndices) {
-          const prevTurn = turnHistory[idx];
-          if (prevTurn) {
-            prevTurn.orchestratorModel = resolvedOrch.key;
-            prevTurn.orchestratorLabel = resolvedOrch.label;
-            prevTurn.orchestratorRole = 'planner';
-          }
-        }
-        turn.orchestratorModel = resolvedOrch.key;
-        turn.orchestratorLabel = resolvedOrch.label;
-        turn.orchestratorRole = 'planner';
-        turnHistory.push(turn);
-        pendingPromptTurnIndices = [];
-        orchestratorPhase = 'executor';
-      } else if (activeOrchestrator && orchestratorPhase) {
-        turn.orchestratorModel = activeOrchestrator.key;
-        turn.orchestratorLabel = activeOrchestrator.label;
-        turn.orchestratorRole = orchestratorPhase;
-        turnHistory.push(turn);
-        if (orchestratorPhase === 'planner') {
-          pendingPromptTurnIndices.push(turnHistory.length - 1);
-        }
-      } else {
-        turnHistory.push(turn);
-        pendingPromptTurnIndices.push(turnHistory.length - 1);
-      }
+      turnHistory.push(turn);
+      segmentTurnIndices.push(turnHistory.length - 1);
     }
+  });
+
+  if (!ok) {
+    return { session: null };
   }
 
-  if (turnHistory.length === 0) return null;
+  if (canResume && (resumeMismatch || !checkedFirstResumedLine)) {
+    return parseAntigravityFile(
+      filePath,
+      stat,
+      pricing,
+      antigravityTitles,
+      antigravityWorkspaces,
+      undefined
+    );
+  }
+
+  const trailingSegmentTurnCount = segmentTurnIndices.length;
+  const trailingPlannerEditedWorkspace = segmentPlannerEditedWorkspace;
+  finalizePromptSegment();
+
+  const resume: AntigravityResumeState = {
+    ino: stat.ino,
+    birthtimeMs: stat.birthtimeMs,
+    pricingRef: pricing,
+    lastUserInputByteOffset,
+    lastUserInputPrefix,
+    lastSegmentStartTurnIndex,
+    currentModel: checkpointModel,
+    workspace: checkpointWorkspace,
+    lastUserPromptChars: checkpointLastUserPromptChars,
+    firstUserTitle: checkpointFirstUserTitle,
+    explicitSettingOrch: checkpointExplicitSettingOrch,
+    startedAt: checkpointStartedAt,
+    lastActiveAt: checkpointLastActiveAt,
+    lastSeenTimestamp: checkpointLastSeenTimestamp,
+    trailingSegmentTurnCount,
+    trailingPlannerEditedWorkspace,
+  };
+
+  if (turnHistory.length === 0) {
+    const normPath = filePath.replace(/\\/g, '/').toLowerCase();
+    const baseName = path.basename(normPath);
+    const hasExplicitName = Boolean(antigravityTitles?.get(sessionId) || firstUserTitle);
+    if (
+      !hasExplicitName ||
+      (!normPath.includes('/brain/') &&
+        baseName !== 'transcript.jsonl' &&
+        baseName !== 'transcript_full.jsonl')
+    ) {
+      return { session: null, resume };
+    }
+  }
 
   const sessionTitle = antigravityTitles?.get(sessionId) || firstUserTitle || sessionId;
   const resolvedWorkspace = workspace || antigravityWorkspaces?.get(sessionId) || 'Global / CLI';
 
-  return summarizeSession({
+  const session = summarizeSession({
     sessionId,
     sessionTitle,
     source: 'antigravity',
@@ -929,18 +1361,17 @@ function parseAntigravityFile(
     lastActiveAt: lastActiveAt || new Date(stat.mtimeMs).toISOString(),
     turnHistory,
   });
+
+  return { session, resume };
 }
 
 function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfig): SessionStats | null {
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, 'utf-8');
-  } catch {
-    return null;
-  }
-
-  const lines = content.split(/\r?\n/);
-  let sessionId = path.basename(filePath, '.jsonl');
+  const fileSessionId = path.basename(filePath, '.jsonl');
+  const isUuidFilename = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    fileSessionId
+  );
+  let sessionId = fileSessionId;
+  let forkedFromId = '';
   let workspace: string | null = null;
   let startedAt = '';
   let lastActiveAt = '';
@@ -953,6 +1384,8 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
 
   const turnMap = new Map<string, UsageTurn>();
   let fallbackCounter = 0;
+  let lastSeenTimestamp = '';
+  const fileFallbackIso = new Date(stat.birthtimeMs || stat.mtimeMs).toISOString();
 
   const normalizedClaudePath = filePath.replace(/\\/g, '/');
   const claudeSubagentMatch = normalizedClaudePath.match(/\/projects\/[^/]+\/([^/]+)\/subagents\/([^/]+)\.jsonl$/i);
@@ -960,15 +1393,15 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
   const claudeSubagentId = claudeSubagentMatch ? claudeSubagentMatch[2] : null;
   let claudeSubagentName = claudeSubagentId || '';
 
-  for (const rawLine of lines) {
+  const ok = forEachJsonLine(filePath, 0, (rawLine) => {
     const line = rawLine.trim();
-    if (!line.startsWith('{')) continue;
+    if (!line.startsWith('{')) return;
 
     let obj: Record<string, any>;
     try {
       obj = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
 
     if (claudeSubagentId) {
@@ -980,10 +1413,33 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
       if (candidateName) claudeSubagentName = candidateName;
     }
 
-    if (typeof obj.sessionId === 'string' && obj.sessionId) {
-      sessionId = obj.sessionId;
-    } else if (typeof obj.session_id === 'string' && obj.session_id) {
-      sessionId = obj.session_id;
+    const explicitForkFrom =
+      (typeof obj.forkedFrom === 'string' && obj.forkedFrom.trim()) ||
+      (typeof obj.forked_from_id === 'string' && obj.forked_from_id.trim()) ||
+      (typeof obj.forkedFromSessionId === 'string' && obj.forkedFromSessionId.trim()) ||
+      (typeof obj.branchedFrom === 'string' && obj.branchedFrom.trim()) ||
+      '';
+    if (explicitForkFrom && explicitForkFrom !== fileSessionId && !forkedFromId) {
+      forkedFromId = explicitForkFrom;
+    }
+
+    const lineSessionId =
+      (typeof obj.sessionId === 'string' && obj.sessionId.trim()) ||
+      (typeof obj.session_id === 'string' && obj.session_id.trim()) ||
+      '';
+
+    if (!claudeSubagentId && isUuidFilename && lineSessionId && lineSessionId !== fileSessionId) {
+      if (!forkedFromId) {
+        forkedFromId = lineSessionId;
+      }
+      if (typeof obj.cwd === 'string' && obj.cwd.trim() && !workspace) {
+        workspace = obj.cwd.trim();
+      }
+      return;
+    }
+
+    if (lineSessionId && !isUuidFilename) {
+      sessionId = lineSessionId;
     }
 
     if (typeof obj.customTitle === 'string' && obj.customTitle.trim()) {
@@ -1000,12 +1456,14 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
       workspace = obj.cwd.trim();
     }
 
-    const timestamp: string =
-      typeof obj.timestamp === 'string'
+    const rawTs: string =
+      typeof obj.timestamp === 'string' && obj.timestamp
         ? obj.timestamp
-        : typeof obj.snapshot?.timestamp === 'string'
+        : typeof obj.snapshot?.timestamp === 'string' && obj.snapshot.timestamp
           ? obj.snapshot.timestamp
-          : new Date(stat.mtimeMs).toISOString();
+          : '';
+    if (rawTs) lastSeenTimestamp = rawTs;
+    const timestamp: string = rawTs || lastSeenTimestamp || fileFallbackIso;
 
     if (timestamp) {
       if (!startedAt || timestamp < startedAt) startedAt = timestamp;
@@ -1027,11 +1485,11 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
           }
         }
       }
-      continue;
+      return;
     }
 
     const isAssistant = obj.type === 'assistant' || obj.message?.role === 'assistant';
-    if (!isAssistant) continue;
+    if (!isAssistant) return;
 
     const msg = obj.message || obj;
     const msgId: string =
@@ -1060,14 +1518,14 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
       cacheWriteTokens = Number(usage.cache_creation_input_tokens ?? usage.cache_creation_tokens ?? 0);
     } else {
       const textContent = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
-      if (!textContent) continue;
+      if (!textContent) return;
       inputTokens = Math.max(250, Math.ceil(lastUserPromptChars / 4));
       outputTokens = estimateTokensFromText(textContent);
       estimated = true;
     }
 
     const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
-    if (totalTokens <= 0) continue;
+    if (totalTokens <= 0) return;
 
     const costCalc = calculateTurnCost(
       {
@@ -1104,7 +1562,8 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
     if (!existing || turn.totalTokens >= existing.totalTokens) {
       turnMap.set(msgId, turn);
     }
-  }
+  });
+  if (!ok) return null;
 
   const turnHistory = Array.from(turnMap.values()).map((turn) =>
     claudeSubagentId
@@ -1115,7 +1574,16 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
         }
       : turn
   );
-  if (turnHistory.length === 0) return null;
+  if (turnHistory.length === 0) {
+    const hasForkOrExplicitTitle = Boolean(forkedFromId || customTitle || summaryTitle || firstUserTitle);
+    if (
+      claudeSubagentId ||
+      !normalizedClaudePath.toLowerCase().includes('/projects/') ||
+      !hasForkOrExplicitTitle
+    ) {
+      return null;
+    }
+  }
 
   const resolvedSessionId = claudeSubagentParentId || sessionId;
   const resolvedWs = workspace || decodeClaudeProjectFolder(filePath);
@@ -1136,6 +1604,7 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
     startedAt: startedAt || new Date(stat.birthtimeMs || stat.mtimeMs).toISOString(),
     lastActiveAt: lastActiveAt || new Date(stat.mtimeMs).toISOString(),
     turnHistory,
+    ...(forkedFromId ? { forkedFromId } : {}),
   });
 }
 
@@ -1216,14 +1685,6 @@ function parseCodexFile(
   pricing: PricingConfig,
   codexTitles?: Map<string, string>
 ): { session: SessionStats | null; relation: CodexThreadRelation | null } {
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, 'utf-8');
-  } catch {
-    return { session: null, relation: null };
-  }
-
-  const lines = content.split(/\r?\n/);
   let sessionId = path.basename(filePath, '.jsonl');
   let workspace = 'Global / CLI';
   let currentModel = pricing.defaults?.codex || 'gpt-6.2-sol';
@@ -1252,22 +1713,23 @@ function parseCodexFile(
   let prevTotalInput = 0;
   let prevTotalCached = 0;
   let prevTotalOutput = 0;
+  let lastSeenTimestamp = '';
+  const fileFallbackIso = new Date(stat.birthtimeMs || stat.mtimeMs).toISOString();
 
-  for (const rawLine of lines) {
+  const ok = forEachJsonLine(filePath, 0, (rawLine) => {
     const line = rawLine.trim();
-    if (!line.startsWith('{')) continue;
+    if (!line.startsWith('{')) return;
 
     let obj: Record<string, any>;
     try {
       obj = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
 
-    const timestamp: string =
-      typeof obj.timestamp === 'string' && obj.timestamp
-        ? obj.timestamp
-        : new Date(stat.mtimeMs).toISOString();
+    const rawTs = typeof obj.timestamp === 'string' && obj.timestamp ? obj.timestamp : '';
+    if (rawTs) lastSeenTimestamp = rawTs;
+    const timestamp: string = rawTs || lastSeenTimestamp || fileFallbackIso;
 
     if (timestamp) {
       if (!startedAt || timestamp < startedAt) startedAt = timestamp;
@@ -1317,7 +1779,7 @@ function parseCodexFile(
       if (metaModel) currentModel = metaModel;
       const metaEffort = normalizeCodexEffort(payload.effort ?? payload.reasoning_effort);
       if (metaEffort) currentEffort = metaEffort;
-      continue;
+      return;
     }
 
     if (obj.type === 'turn_context') {
@@ -1338,7 +1800,7 @@ function parseCodexFile(
       if (typeof payload.cwd === 'string' && payload.cwd.trim() && workspace === 'Global / CLI') {
         workspace = payload.cwd.trim();
       }
-      continue;
+      return;
     }
 
     if (obj.type === 'response_item' && payload.role === 'developer') {
@@ -1346,7 +1808,7 @@ function parseCodexFile(
       if (devText.includes('You are in a side conversation, not the main thread.')) {
         isSideChat = true;
       }
-      continue;
+      return;
     }
 
     if (
@@ -1364,31 +1826,31 @@ function parseCodexFile(
         firstUserTitle = '';
         turnHistory.length = 0;
         startedAt = '';
-        continue;
+        return;
       }
       if (!firstUserTitle) {
         const candidate = cleanCodexUserTitle(rawUserText);
         if (candidate) firstUserTitle = candidate;
       }
-      continue;
+      return;
     }
 
     if (obj.type === 'event_msg' && payload.type === 'user_message' && !firstUserTitle) {
       const candidate = cleanCodexUserTitle(String(payload.message || payload.text || ''));
       if (candidate) firstUserTitle = candidate;
-      continue;
+      return;
     }
 
     if (obj.type === 'event_msg' && payload.type === 'token_count') {
       const info = payload.info;
-      if (!info || typeof info !== 'object') continue;
+      if (!info || typeof info !== 'object') return;
 
       const totalUsage = info.total_token_usage;
       const lastUsage = info.last_token_usage;
 
       if (totalUsage && typeof totalUsage === 'object') {
         const sig = `${totalUsage.input_tokens ?? 0}:${totalUsage.cached_input_tokens ?? 0}:${totalUsage.output_tokens ?? 0}:${totalUsage.total_tokens ?? 0}`;
-        if (sig === prevTotalTokensSig) continue;
+        if (sig === prevTotalTokensSig) return;
         prevTotalTokensSig = sig;
       }
 
@@ -1416,12 +1878,12 @@ function parseCodexFile(
         prevTotalCached = curCached;
         prevTotalOutput = curOut;
       } else {
-        continue;
+        return;
       }
 
       const nonCachedInput = rawInput >= cachedInput ? rawInput - cachedInput : rawInput;
       const totalTokens = nonCachedInput + cachedInput + outputTokens;
-      if (totalTokens <= 0) continue;
+      if (totalTokens <= 0) return;
 
       const baseTurnModel =
         (typeof info.model === 'string' && info.model.trim()) ||
@@ -1461,6 +1923,9 @@ function parseCodexFile(
         estimated: false,
       });
     }
+  });
+  if (!ok) {
+    return { session: null, relation: null };
   }
 
   const resolvedSideParent =
@@ -1484,7 +1949,24 @@ function parseCodexFile(
         }
       : null;
 
-  if (turnHistory.length === 0) return { session: null, relation };
+  const standaloneCodexForkFrom =
+    !relation && forkedFromId && forkedFromId !== sessionId ? forkedFromId : '';
+
+  if (turnHistory.length === 0) {
+    if (relation) return { session: null, relation };
+    const uuidTail = sessionId.match(
+      /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+    );
+    if (uuidTail && uuidTail[1]) {
+      sessionId = uuidTail[1];
+    }
+    const hasForkOrExplicitTitle = Boolean(
+      standaloneCodexForkFrom || codexTitles?.get(sessionId) || firstUserTitle
+    );
+    if (!hasForkOrExplicitTitle) {
+      return { session: null, relation };
+    }
+  }
 
   const indexedTitle = codexTitles?.get(sessionId);
   const resolvedTitle = indexedTitle || firstUserTitle || sessionId;
@@ -1498,6 +1980,7 @@ function parseCodexFile(
     startedAt: startedAt || turnHistory[0]?.timestamp || new Date(stat.birthtimeMs || stat.mtimeMs).toISOString(),
     lastActiveAt: lastActiveAt || new Date(stat.mtimeMs).toISOString(),
     turnHistory,
+    ...(standaloneCodexForkFrom ? { forkedFromId: standaloneCodexForkFrom } : {}),
   });
 
   return { session, relation };
@@ -1512,6 +1995,7 @@ function summarizeSession(params: {
   startedAt: string;
   lastActiveAt: string;
   turnHistory: UsageTurn[];
+  forkedFromId?: string;
 }): SessionStats {
   let inputTokens = 0;
   let outputTokens = 0;
@@ -1544,8 +2028,14 @@ function summarizeSession(params: {
   }
 
   const lastTurn = params.turnHistory[params.turnHistory.length - 1];
-  let primaryModel = lastTurn?.orchestratorModel || lastTurn?.normalizedModel || 'unknown';
-  let primaryModelLabel = lastTurn?.orchestratorLabel || lastTurn?.modelLabel || 'Unknown';
+  let primaryModel =
+    params.turnHistory.length === 0
+      ? 'none'
+      : lastTurn?.orchestratorModel || lastTurn?.normalizedModel || 'unknown';
+  let primaryModelLabel =
+    params.turnHistory.length === 0
+      ? '—'
+      : lastTurn?.orchestratorLabel || lastTurn?.modelLabel || 'Unknown';
   let maxCount = -1;
   for (const [modelKey, info] of modelCounts.entries()) {
     if (info.count >= maxCount) {
@@ -1576,6 +2066,7 @@ function summarizeSession(params: {
     cacheSavingsUSD,
     estimatedTurns,
     turnHistory: params.turnHistory,
+    ...(params.forkedFromId ? { forkedFromId: params.forkedFromId } : {}),
   };
 }
 
@@ -1628,8 +2119,18 @@ export function parseSingleFile(
 
   let session: SessionStats | null = null;
   let codexRelation: CodexThreadRelation | null = null;
+  let antigravityResume: AntigravityResumeState | undefined;
   if (source === 'antigravity') {
-    session = parseAntigravityFile(filePath, stat, pricing, resolvedTitles, resolvedWorkspaces);
+    const parsedAgy = parseAntigravityFile(
+      filePath,
+      stat,
+      pricing,
+      resolvedTitles,
+      resolvedWorkspaces,
+      cached
+    );
+    session = parsedAgy.session;
+    antigravityResume = parsedAgy.resume;
   } else if (source === 'claude') {
     session = parseClaudeFile(filePath, stat, pricing);
   } else {
@@ -1643,6 +2144,7 @@ export function parseSingleFile(
     size: stat.size,
     session,
     ...(codexRelation ? { codexRelation } : {}),
+    ...(antigravityResume ? { antigravityResume } : {}),
   });
 
   return session;
@@ -1688,28 +2190,39 @@ function stampLatestPromptOrchestratorTurns(
   if (session.turnHistory.length === 0) return session;
 
   let trailingCount = 0;
-  try {
-    const lines = fs.readFileSync(transcriptPath, 'utf-8').split(/\r?\n/);
+  let trailingPlannerEditedWorkspace = false;
+  const cachedResume = fileCache.get(transcriptPath)?.antigravityResume;
+  if (cachedResume) {
+    trailingCount = cachedResume.trailingSegmentTurnCount;
+    trailingPlannerEditedWorkspace = cachedResume.trailingPlannerEditedWorkspace;
+  } else {
     let afterUserTurns = 0;
-    for (const rawLine of lines) {
+    forEachJsonLine(transcriptPath, 0, (rawLine) => {
       const trimmed = rawLine.trim();
-      if (!trimmed.startsWith('{')) continue;
+      if (!trimmed.startsWith('{')) return;
       let obj: Record<string, any>;
       try {
         obj = JSON.parse(trimmed);
       } catch {
-        continue;
+        return;
       }
       if (obj.type === 'USER_INPUT') {
         afterUserTurns = 0;
+        trailingPlannerEditedWorkspace = false;
       } else if (isAntigravityPlannerResponseObj(obj)) {
         afterUserTurns += 1;
+        const turnModel = typeof obj.model === 'string' ? obj.model : '';
+        if (!isAntigravityExecutorModel(turnModel) && Array.isArray(obj.tool_calls)) {
+          if (obj.tool_calls.some((tc: any) => doesAntigravityToolCallMutateWorkspace(tc))) {
+            trailingPlannerEditedWorkspace = true;
+          }
+        }
       }
-    }
-    trailingCount = Math.max(1, afterUserTurns);
-  } catch {
-    trailingCount = 1;
+    });
+    trailingCount = afterUserTurns;
   }
+
+  if (trailingCount <= 0 || trailingPlannerEditedWorkspace) return session;
 
   const startIdx = Math.max(0, session.turnHistory.length - trailingCount);
   let changed = false;
@@ -1737,6 +2250,7 @@ function stampLatestPromptOrchestratorTurns(
     startedAt: session.startedAt,
     lastActiveAt: session.lastActiveAt,
     turnHistory: updatedTurns,
+    ...(session.forkedFromId ? { forkedFromId: session.forkedFromId } : {}),
   });
 
   const cached = fileCache.get(transcriptPath);
@@ -2039,7 +2553,9 @@ function matchBtwParent(
   subagentTitle?: string;
   workspace?: string;
 } | null {
-  if (session.untrackedHistory || btwEntries.length === 0) return null;
+  if (session.untrackedHistory || session.turnHistory.length === 0 || btwEntries.length === 0) {
+    return null;
+  }
 
   const startStr = session.startedAt || session.turnHistory[0]?.timestamp || '';
   const startedMs = startStr ? new Date(startStr).getTime() : NaN;
@@ -2258,8 +2774,12 @@ function mergeSessionsAndSubagents(
       subagentBuckets.set(child.parentKey, bucket);
       mergedSubagentKeys.add(getSessionKey(child.session.source, child.session.sessionId));
     } else {
-      // Standalone subagent or /btw whose parent has no turns yet: preserve project workspace & readable title
       const childKey = getSessionKey(child.session.source, child.session.sessionId);
+      if (child.session.turnHistory.length === 0) {
+        mergedSubagentKeys.add(childKey);
+        continue;
+      }
+      // Standalone subagent or /btw whose parent has no turns yet: preserve project workspace & readable title
       const hasUuidTitle =
         !child.session.sessionTitle || child.session.sessionTitle === child.session.sessionId;
       const resolvedWs =
@@ -2304,6 +2824,7 @@ function mergeSessionsAndSubagents(
         startedAt,
         lastActiveAt,
         turnHistory: combinedTurns,
+        ...(base.forkedFromId ? { forkedFromId: base.forkedFromId } : {}),
       })
     );
   }
@@ -2311,9 +2832,120 @@ function mergeSessionsAndSubagents(
   return { merged, mergedSubagentKeys };
 }
 
+function loadCodexEmptySessionsFromDb(
+  codexDir: string,
+  seenCodexIds: Set<string>,
+  codexTitles: Map<string, string>
+): SessionStats[] {
+  if (!fs.existsSync(codexDir)) return [];
+  let DatabaseSync: any = null;
+  try {
+    ({ DatabaseSync } = require('node:sqlite'));
+  } catch {
+    return [];
+  }
+
+  const results: SessionStats[] = [];
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(codexDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.(?:sqlite|db)$/i.test(entry.name)) continue;
+    const dbPath = path.join(codexDir, entry.name);
+    let db: any = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const hasThreads = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='threads'")
+        .get();
+      if (!hasThreads) continue;
+      let rows: Array<{
+        id?: string;
+        title?: string;
+        cwd?: string;
+        created_at?: number | string;
+        updated_at?: number | string;
+        archived?: number;
+        forked_from_id?: string;
+      }>;
+      try {
+        rows = db
+          .prepare(
+            'SELECT id, title, cwd, created_at, updated_at, archived, forked_from_id FROM threads WHERE COALESCE(archived, 0) = 0'
+          )
+          .all();
+      } catch {
+        rows = db
+          .prepare(
+            'SELECT id, title, cwd, created_at, updated_at, archived FROM threads WHERE COALESCE(archived, 0) = 0'
+          )
+          .all();
+      }
+      for (const row of rows) {
+        const id = typeof row.id === 'string' ? row.id.trim() : '';
+        if (!id || seenCodexIds.has(id)) continue;
+        const explicitTitle =
+          (typeof row.title === 'string' ? cleanChatTitle(row.title) : '') ||
+          codexTitles.get(id) ||
+          '';
+        const forkedFrom =
+          typeof row.forked_from_id === 'string' && row.forked_from_id.trim() !== id
+            ? row.forked_from_id.trim()
+            : '';
+        if (!forkedFrom && !explicitTitle) continue;
+        seenCodexIds.add(id);
+        const toMs = (val: number | string | undefined): number => {
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            return val > 0 && val < 1e12 ? val * 1000 : val;
+          }
+          if (typeof val === 'string' && val.trim()) {
+            const asNum = Number(val);
+            if (Number.isFinite(asNum)) return asNum > 0 && asNum < 1e12 ? asNum * 1000 : asNum;
+            const parsed = new Date(val).getTime();
+            if (!Number.isNaN(parsed)) return parsed;
+          }
+          return 0;
+        };
+        const createdMs = toMs(row.created_at);
+        const updatedMs = toMs(row.updated_at) || createdMs;
+        const startedAt = createdMs > 0 ? new Date(createdMs).toISOString() : new Date().toISOString();
+        const lastActiveAt = updatedMs > 0 ? new Date(updatedMs).toISOString() : startedAt;
+        const rawWs = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : 'Global / CLI';
+        results.push(
+          summarizeSession({
+            sessionId: id,
+            sessionTitle: explicitTitle || id,
+            source: 'codex',
+            workspace: toRelativeHomePath(rawWs),
+            filePath: toRelativeHomePath(dbPath),
+            startedAt,
+            lastActiveAt,
+            turnHistory: [],
+            ...(forkedFrom ? { forkedFromId: forkedFrom } : {}),
+          })
+        );
+      }
+    } catch {
+      // Ignore locked or incompatible Codex SQLite DB
+    } finally {
+      try {
+        db?.close?.();
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+  return results;
+}
+
 export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
   if (forceClearCache) {
     fileCache.clear();
+    antigravityConvFileCache.clear();
   }
 
   const pricing = loadPricing(forceClearCache);
@@ -2339,24 +2971,89 @@ export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
       fileCache.delete(cachedPath);
     }
   }
+  const activeConvPaths = new Set<string>(antigravityMeta.activeConversationFiles.values());
+  for (const cachedConvPath of antigravityConvFileCache.keys()) {
+    if (!activeConvPaths.has(cachedConvPath)) {
+      antigravityConvFileCache.delete(cachedConvPath);
+    }
+  }
 
   const rawLiveSessions: SessionStats[] = [];
   const rawOrphanedDeletedSessions: SessionStats[] = [];
+  const parsedAntigravityById = new Map<string, SessionStats>();
+  const nowMs = Date.now();
 
   for (const file of geminiFiles) {
-    const session = parseSingleFile(
+    const parsedSession = parseSingleFile(
       file,
       'antigravity',
       pricing,
       antigravityMeta.titles,
       antigravityMeta.workspaces
     );
-    if (!session) continue;
-    if (isOrphanedAntigravitySession(file, session.sessionId, antigravityMeta)) {
-      rawOrphanedDeletedSessions.push(session);
+    if (!parsedSession) continue;
+    if (isOrphanedAntigravitySession(file, parsedSession.sessionId, antigravityMeta)) {
+      if (parsedSession.turns > 0) {
+        rawOrphanedDeletedSessions.push(parsedSession);
+      }
     } else {
+      let session = parsedSession;
+      if (session.turns > 0 && !antigravityMeta.parentIds.has(session.sessionId)) {
+        const lastMs = new Date(session.lastActiveAt).getTime();
+        if (!Number.isNaN(lastMs) && nowMs - lastMs <= 10 * 60 * 1000) {
+          const activeOrch = readActiveAntigravityOrchestratorSetting(file, geminiDir);
+          if (activeOrch) {
+            session = stampLatestPromptOrchestratorTurns(file, session, activeOrch);
+          }
+        }
+      }
+      parsedAntigravityById.set(session.sessionId, session);
       rawLiveSessions.push(session);
     }
+  }
+
+  // Enrich active Antigravity forks with forkedFromId & synthesize 0-turn forks / explicitly initialized chats (excluding untouched CLI startup stubs)
+  for (const [id, convFilePath] of antigravityMeta.activeConversationFiles.entries()) {
+    if (antigravityMeta.parentIds.has(id)) continue;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(convFilePath);
+    } catch {
+      continue;
+    }
+    const convInfo = inspectAntigravityConvFile(convFilePath, stat);
+    const existingLive = parsedAntigravityById.get(id);
+    if (existingLive) {
+      if (convInfo.forkedFromId && !existingLive.forkedFromId) {
+        existingLive.forkedFromId = convInfo.forkedFromId;
+      }
+      continue;
+    }
+
+    const summaryStepCount = antigravityMeta.stepCounts.get(id) ?? 0;
+    const explicitTitle = antigravityMeta.titles.get(id) || '';
+    // Skip untouched CLI startup stubs (0 steps, empty title, not a fork)
+    if (!convInfo.forkedFromId && summaryStepCount <= 0 && !explicitTitle) {
+      continue;
+    }
+
+    const resolvedWs =
+      antigravityMeta.workspaces.get(id) || convInfo.workspace || 'Global / CLI';
+    const startedIso = new Date(stat.birthtimeMs || stat.mtimeMs).toISOString();
+    const lastIso = antigravityMeta.lastModifiedTimes.get(id) || new Date(stat.mtimeMs).toISOString();
+    rawLiveSessions.push(
+      summarizeSession({
+        sessionId: id,
+        sessionTitle: explicitTitle || id,
+        source: 'antigravity',
+        workspace: toRelativeHomePath(resolvedWs),
+        filePath: toRelativeHomePath(convFilePath),
+        startedAt: startedIso,
+        lastActiveAt: lastIso,
+        turnHistory: [],
+        ...(convInfo.forkedFromId ? { forkedFromId: convInfo.forkedFromId } : {}),
+      })
+    );
   }
 
   for (const file of claudeFiles) {
@@ -2387,16 +3084,24 @@ export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
     }
   };
 
+  const seenCodexIds = new Set<string>();
   for (const file of codexLiveFiles) {
     const session = parseSingleFile(file, 'codex', pricing, undefined, undefined, codexMeta.titles);
     recordCodexSessionMeta(file, session);
-    if (session) rawLiveSessions.push(session);
+    if (session) {
+      seenCodexIds.add(session.sessionId);
+      rawLiveSessions.push(session);
+    }
+  }
+
+  for (const emptyCodex of loadCodexEmptySessionsFromDb(codexDir, seenCodexIds, codexMeta.titles)) {
+    rawLiveSessions.push(emptyCodex);
   }
 
   for (const file of codexArchivedFiles) {
     const session = parseSingleFile(file, 'codex', pricing, undefined, undefined, codexMeta.titles);
     recordCodexSessionMeta(file, session);
-    if (session) rawOrphanedDeletedSessions.push(session);
+    if (session && session.turns > 0) rawOrphanedDeletedSessions.push(session);
   }
 
   const btwEntries = loadBtwHistoryEntries(geminiDir, claudeDir, codexDir);

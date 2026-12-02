@@ -5,8 +5,10 @@ import {
   ArrowUp,
   ArrowUpDown,
   Bot,
+  Calendar,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Cpu,
@@ -14,6 +16,7 @@ import {
   DollarSign,
   Download,
   FolderGit2,
+  GitFork,
   Layers,
   LayoutGrid,
   MessageSquare,
@@ -46,6 +49,7 @@ import {
   accumulateOrchestratorRole,
   buildWorkspaceGroups,
   computeDailyHeatmap,
+  computeMonthlyHistorySummaries,
   computeMonthlyProjection,
   computeTopWorkspaces,
   convertMoney,
@@ -54,6 +58,9 @@ import {
   filterSessionsInWindow,
   formatDisplayCurrencyAmount,
   formatMoney,
+  formatMonthLabel,
+  getCurrentMonthKey,
+  getMonthWindowBounds,
   getPreviousWindowBounds,
   getSessionModelBreakdown,
   getSessionSubagentBreakdown,
@@ -61,8 +68,11 @@ import {
   getTotalSubscriptionDisplayAmount,
   getTurnDisplayModel,
   getTurnDisplayModelKey,
+  isValidMonthKey,
   normalizeWorkspaceKey,
+  shiftMonthKey,
   sortWorkspaceGroups,
+  toLocalDayKey,
   workspacesToCsv,
   workspacesToJson,
   type Currency,
@@ -175,6 +185,34 @@ function findModelRate(
     (normalizedModel ? pricing.models[normalizedModel] : undefined) ||
     Object.values(pricing.models).find((r) => r.label === modelLabel)
   );
+}
+
+function resolveDisplayRateAt(
+  normalizedModel: string | undefined,
+  modelLabel: string,
+  pricing: BurnrateSnapshot['pricing'] | undefined,
+  refIso: string
+): ModelRate | undefined {
+  if (!pricing) return undefined;
+  const history = pricing.history;
+  if (history && history.length > 0 && refIso) {
+    let activeSnapshot = history[0];
+    for (const snap of history) {
+      if (snap.effectiveFrom <= refIso) {
+        activeSnapshot = snap;
+      } else {
+        break;
+      }
+    }
+    const snapModels = activeSnapshot.models;
+    const fromSnap =
+      (normalizedModel ? snapModels?.[normalizedModel] : undefined) ||
+      Object.values(snapModels || {}).find(
+        (r) => r.label === modelLabel || r.label.toLowerCase() === modelLabel.toLowerCase()
+      );
+    if (fromSnap) return fromSnap;
+  }
+  return findModelRate(normalizedModel, modelLabel, pricing);
 }
 
 function getOrchestratorPhysicalFallbackKeys(normalizedModel: string | undefined): {
@@ -545,14 +583,17 @@ function parseToolFilter(raw?: string | null): ToolFilter | undefined {
     : undefined;
 }
 
+const DASHBOARD_TIME_RANGES = ['month', '24h', '7d', 'all'] as const;
+const TIME_RANGE_STORAGE_KEY = 'burnrate_time_range_v2';
+
 function parseTimeRange(raw?: string | null): TimeRange | undefined {
-  const lower = raw?.toLowerCase();
-  return lower === '24h' || lower === '7d' || lower === '30d' || lower === 'all'
+  const lower = raw?.trim().toLowerCase();
+  return lower === 'month' || lower === '24h' || lower === '7d' || lower === '30d' || lower === 'all'
     ? lower
     : undefined;
 }
 
-function clearUrlOverrideParam(key: 'currency' | 'tool' | 'range') {
+function clearUrlOverrideParam(key: 'currency' | 'tool' | 'range' | 'month') {
   if (typeof window === 'undefined' || !window.location.search) return;
   const params = new URLSearchParams(window.location.search);
   if (!params.has(key)) return;
@@ -566,13 +607,24 @@ function readUrlLaunchOverrides(): {
   currency?: Currency;
   toolFilter?: ToolFilter;
   timeRange?: TimeRange;
+  monthKey?: string;
 } {
   if (typeof window === 'undefined') return {};
   const params = new URLSearchParams(window.location.search);
+  const rawRange = params.get('range')?.trim();
+  const rawMonth = params.get('month')?.trim();
+  const rangeIsMonth = Boolean(rawRange && isValidMonthKey(rawRange));
+  const monthKey =
+    rawMonth && isValidMonthKey(rawMonth)
+      ? rawMonth
+      : rangeIsMonth
+        ? rawRange
+        : undefined;
   return {
     currency: parseCurrency(params.get('currency')),
     toolFilter: parseToolFilter(params.get('tool')),
-    timeRange: parseTimeRange(params.get('range')),
+    timeRange: rangeIsMonth ? 'month' : parseTimeRange(rawRange),
+    monthKey,
   };
 }
 
@@ -592,14 +644,38 @@ export default function App() {
     () => urlOverrides.toolFilter || parseToolFilter(localStorage.getItem('burnrate_tool_filter')) || 'all'
   );
   const [timeRange, setTimeRange] = useState<TimeRange>(
-    () => urlOverrides.timeRange || parseTimeRange(localStorage.getItem('burnrate_time_range')) || 'all'
+    () => urlOverrides.timeRange || parseTimeRange(localStorage.getItem(TIME_RANGE_STORAGE_KEY)) || 'month'
   );
+  const [selectedMonth, setSelectedMonth] = useState<string>(
+    () => urlOverrides.monthKey || getCurrentMonthKey()
+  );
+  const [dailyChartMetric, setDailyChartMetric] = useState<'cost' | 'tokens'>('cost');
+  const [isMonthMenuOpen, setIsMonthMenuOpen] = useState<boolean>(false);
+  const monthMenuRef = useRef<HTMLDivElement | null>(null);
   const [currency, setCurrency] = useState<Currency>(
     () => urlOverrides.currency || parseCurrency(localStorage.getItem('burnrate_currency')) || 'USD'
   );
   const [searchQuery, setSearchQuery] = useState<string>('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [tableModelFilter, setTableModelFilter] = useState<string>('all');
+
+  useEffect(() => {
+    if (!isMonthMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (monthMenuRef.current && !monthMenuRef.current.contains(e.target as Node)) {
+        setIsMonthMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMonthMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMonthMenuOpen]);
 
   useEffect(() => {
     const syncColorScheme = (e: StorageEvent) => {
@@ -724,9 +800,24 @@ export default function App() {
   };
   const selectTimeRange = (next: TimeRange) => {
     userTouchedRangeRef.current = true;
+    if (next === 'month' && timeRange === 'month') {
+      setSelectedMonth(getCurrentMonthKey());
+    }
     setTimeRange(next);
-    localStorage.setItem('burnrate_time_range', next);
+    localStorage.setItem(TIME_RANGE_STORAGE_KEY, next);
+    setIsMonthMenuOpen(false);
     clearUrlOverrideParam('range');
+    clearUrlOverrideParam('month');
+  };
+  const selectMonthKey = (nextMonth: string) => {
+    if (!isValidMonthKey(nextMonth)) return;
+    userTouchedRangeRef.current = true;
+    setSelectedMonth(nextMonth);
+    setTimeRange('month');
+    localStorage.setItem(TIME_RANGE_STORAGE_KEY, 'month');
+    setIsMonthMenuOpen(false);
+    clearUrlOverrideParam('range');
+    clearUrlOverrideParam('month');
   };
   const userSettings: UserSettings = useMemo(() => {
     const raw = snapshot?.settings;
@@ -862,6 +953,7 @@ export default function App() {
             currency?: Currency;
             toolFilter?: ToolFilter;
             timeRange?: TimeRange;
+            monthKey?: string;
           } | null
         ) => {
           if (!defaults) return;
@@ -879,23 +971,32 @@ export default function App() {
           }
           if (!urlOverrides.timeRange && !userTouchedRangeRef.current && defaults.timeRange) {
             setTimeRange(defaults.timeRange);
-            localStorage.setItem('burnrate_time_range', defaults.timeRange);
+            localStorage.setItem(TIME_RANGE_STORAGE_KEY, defaults.timeRange);
+          }
+          if (
+            !urlOverrides.monthKey &&
+            !userTouchedRangeRef.current &&
+            defaults.monthKey &&
+            isValidMonthKey(defaults.monthKey)
+          ) {
+            setSelectedMonth(defaults.monthKey);
           }
         }
       )
       .catch(() => {});
 
-    // Initial fetch fallback
+    // Initial gzipped fetch (avoids duplicate 1.5MB SSE init payload + double initial render)
     fetch('/api/stats')
-      .then((res) => res.json())
-      .then((data: BurnrateSnapshot) => {
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: BurnrateSnapshot | null) => {
+        if (!data) return;
         setSnapshot(data);
         setLastSyncTime(new Date().toLocaleTimeString());
       })
       .catch(() => {});
 
-    // Real-Time Server-Sent Events connection
-    const es = new EventSource('/api/events');
+    // Real-Time Server-Sent Events connection (skip redundant init payload since /api/stats fetches gzipped)
+    const es = new EventSource('/api/events?skipInit=1');
 
     es.onopen = () => {
       setSseConnected(true);
@@ -986,20 +1087,27 @@ export default function App() {
     }
   };
 
-  // Global KPIs & charts scoped to topbar toolFilter and timeRange
+  // Global KPIs & charts scoped to topbar toolFilter, timeRange & selectedMonth
   const analytics = useMemo(() => {
     if (!snapshot) return null;
 
+    const nowMs = Date.now();
+    const currentMonthKey = getCurrentMonthKey(nowMs);
+    const effectiveMonthKey = isValidMonthKey(selectedMonth) ? selectedMonth : currentMonthKey;
     const includeDeleted = userSettings.includeDeletedInTotals;
     const trackingStartAt = userSettings.trackingStartAt;
     const activeFilteredSessions: SessionStats[] = filterSessions(snapshot.sessions, {
       toolFilter,
       timeRange,
+      monthKey: effectiveMonthKey,
+      now: nowMs,
       trackingStartAt,
     });
     const deletedFilteredSessions: SessionStats[] = filterSessions(snapshot.deletedSessions || [], {
       toolFilter,
       timeRange,
+      monthKey: effectiveMonthKey,
+      now: nowMs,
       trackingStartAt,
     }).sort((a, b) => {
       const aKey = a.deletedAt || a.lastActiveAt || '';
@@ -1011,6 +1119,28 @@ export default function App() {
     const allFilteredSessions: SessionStats[] = includeDeleted
       ? [...activeFilteredSessions, ...trackedDeletedSessions]
       : [...activeFilteredSessions];
+
+    const allDeletedSessions: SessionStats[] = filterSessions(snapshot.deletedSessions || [], {
+      toolFilter,
+      timeRange: 'all',
+      trackingStartAt,
+    }).sort(
+      (a, b) => {
+        const aKey = a.deletedAt || a.lastActiveAt || '';
+        const bKey = b.deletedAt || b.lastActiveAt || '';
+        return bKey > aKey ? 1 : -1;
+      }
+    );
+    const allTrackedDeletedSessions = allDeletedSessions.filter((s) => !s.untrackedHistory);
+    const allLegacyDeletedCount = allDeletedSessions.length - allTrackedDeletedSessions.length;
+    let allDeletedCostUSD = 0;
+    let allDeletedTokens = 0;
+    let allDeletedCacheSavingsUSD = 0;
+    for (const d of allTrackedDeletedSessions) {
+      allDeletedCostUSD += d.costUSD;
+      allDeletedTokens += d.totalTokens;
+      allDeletedCacheSavingsUSD += d.cacheSavingsUSD;
+    }
 
     let totalCostUSD = 0;
     let totalCacheSavingsUSD = 0;
@@ -1042,9 +1172,36 @@ export default function App() {
         claudeUSD: number;
         codexUSD: number;
         totalUSD: number;
+        antigravityTokens: number;
+        claudeTokens: number;
+        codexTokens: number;
         tokens: number;
       }
     >();
+    const monthBounds = timeRange === 'month' ? getMonthWindowBounds(effectiveMonthKey) : null;
+    const periodRefIso = new Date(
+      monthBounds ? Math.min(nowMs, monthBounds.endMs - 1) : nowMs
+    ).toISOString();
+    if (monthBounds && allFilteredSessions.length > 0) {
+      const maxDay =
+        effectiveMonthKey === currentMonthKey
+          ? Math.min(monthBounds.daysInMonth, new Date(nowMs).getDate())
+          : monthBounds.daysInMonth;
+      for (let day = 1; day <= maxDay; day++) {
+        const seedDayKey = `${effectiveMonthKey}-${String(day).padStart(2, '0')}`;
+        dailyMap.set(seedDayKey, {
+          date: seedDayKey,
+          antigravityUSD: 0,
+          claudeUSD: 0,
+          codexUSD: 0,
+          totalUSD: 0,
+          antigravityTokens: 0,
+          claudeTokens: 0,
+          codexTokens: 0,
+          tokens: 0,
+        });
+      }
+    }
     const modelMap = new Map<
       string,
       {
@@ -1090,35 +1247,45 @@ export default function App() {
       else codexCost += session.costUSD;
 
       for (const t of session.turnHistory) {
-        const dayKey = (t.timestamp || session.lastActiveAt).slice(0, 10);
+        const dayKey = toLocalDayKey(t.timestamp || session.lastActiveAt);
         const dayEntry = dailyMap.get(dayKey) || {
           date: dayKey,
           antigravityUSD: 0,
           claudeUSD: 0,
           codexUSD: 0,
           totalUSD: 0,
+          antigravityTokens: 0,
+          claudeTokens: 0,
+          codexTokens: 0,
           tokens: 0,
         };
-        if (session.source === 'antigravity') dayEntry.antigravityUSD += t.costUSD;
-        else if (session.source === 'claude') dayEntry.claudeUSD += t.costUSD;
-        else dayEntry.codexUSD += t.costUSD;
+        if (session.source === 'antigravity') {
+          dayEntry.antigravityUSD += t.costUSD;
+          dayEntry.antigravityTokens += t.totalTokens;
+        } else if (session.source === 'claude') {
+          dayEntry.claudeUSD += t.costUSD;
+          dayEntry.claudeTokens += t.totalTokens;
+        } else {
+          dayEntry.codexUSD += t.costUSD;
+          dayEntry.codexTokens += t.totalTokens;
+        }
         dayEntry.totalUSD += t.costUSD;
         dayEntry.tokens += t.totalTokens;
         dailyMap.set(dayKey, dayEntry);
 
         const displayModel = getTurnDisplayModel(t);
         const displayModelKey = getTurnDisplayModelKey(t);
-        const physicalRate =
-          (t.normalizedModel ? snapshot.pricing?.models?.[t.normalizedModel] : undefined) ||
-          Object.values(snapshot.pricing?.models || {}).find(
-            (r) => r.label === t.modelLabel || r.label.toLowerCase() === t.model.toLowerCase()
-          );
+        const physicalRate = resolveDisplayRateAt(
+          t.normalizedModel,
+          t.modelLabel || t.model,
+          snapshot.pricing,
+          periodRefIso
+        );
 
         let modEntry = modelMap.get(displayModel);
         if (!modEntry) {
           const matchedRate =
-            (displayModelKey ? snapshot.pricing?.models?.[displayModelKey] : undefined) ||
-            Object.values(snapshot.pricing?.models || {}).find((r) => r.label === displayModel) ||
+            resolveDisplayRateAt(displayModelKey, displayModel, snapshot.pricing, periodRefIso) ||
             physicalRate;
           modEntry = {
             model: displayModel,
@@ -1175,6 +1342,7 @@ export default function App() {
         codexUSD: Number(d.codexUSD.toFixed(3)),
         totalUSD: Number(d.totalUSD.toFixed(3)),
       }));
+    const activeDaysInPeriod = timelineData.filter((d) => d.totalUSD > 0 || d.tokens > 0).length;
 
     const modelData = Array.from(modelMap.values())
       .sort((a, b) => b.costUSD - a.costUSD)
@@ -1190,9 +1358,8 @@ export default function App() {
     const promptPool = totalInputTokens + totalCacheReadTokens;
     const cacheHitRate = promptPool > 0 ? (totalCacheReadTokens / promptPool) * 100 : 0;
 
-    // Period-over-period comparison (24h, 7d, 30d vs previous window)
-    const nowMs = Date.now();
-    const prevBounds = getPreviousWindowBounds(timeRange, nowMs);
+    // Period-over-period comparison (month vs prev month; 24h/7d/30d vs previous rolling window)
+    const prevBounds = getPreviousWindowBounds(timeRange, nowMs, effectiveMonthKey);
     let deltas: {
       label: string;
       costPct: number | null;
@@ -1234,6 +1401,24 @@ export default function App() {
       timeRange: 'all',
       trackingStartAt,
     });
+    const tableAllTimeModelCostMap = new Map<string, number>();
+    for (const session of filterSessions(snapshot.sessions, {
+      toolFilter,
+      timeRange: 'all',
+      trackingStartAt,
+    })) {
+      for (const t of session.turnHistory) {
+        const displayModel = getTurnDisplayModel(t);
+        tableAllTimeModelCostMap.set(
+          displayModel,
+          (tableAllTimeModelCostMap.get(displayModel) || 0) + t.costUSD
+        );
+      }
+    }
+    const tableAvailableModels = Array.from(tableAllTimeModelCostMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([model]) => model);
+    const monthlyHistory = computeMonthlyHistorySummaries(toolScopedAllTime, nowMs);
     const projection = computeMonthlyProjection(toolScopedAllTime, nowMs);
     const heatmapDays = computeDailyHeatmap(toolScopedAllTime, 13, nowMs);
     const topWorkspaces = computeTopWorkspaces(allFilteredSessions, 7);
@@ -1245,6 +1430,11 @@ export default function App() {
         : subs[toolFilter];
 
     return {
+      currentMonthKey,
+      effectiveMonthKey,
+      periodRefIso,
+      monthlyHistory,
+      activeDaysInPeriod,
       totalCostUSD,
       totalCacheSavingsUSD,
       totalInputTokens,
@@ -1266,6 +1456,7 @@ export default function App() {
       timelineData,
       modelData,
       availableModels,
+      tableAvailableModels,
       filteredSessions: activeFilteredSessions,
       totalSessionsCount: activeFilteredSessions.length,
       deletedSessions: deletedFilteredSessions,
@@ -1276,25 +1467,55 @@ export default function App() {
       deletedCostUSD,
       deletedTokens,
       deletedCacheSavingsUSD,
+      allDeletedSessions,
+      allTrackedDeletedSessions,
+      allDeletedSessionsCount: allDeletedSessions.length,
+      allTrackedDeletedCount: allTrackedDeletedSessions.length,
+      allLegacyDeletedCount,
+      allDeletedCostUSD,
+      allDeletedTokens,
+      allDeletedCacheSavingsUSD,
       totalAllSessionsCount: allFilteredSessions.length,
     };
-  }, [snapshot, toolFilter, timeRange, userSettings]);
+  }, [snapshot, toolFilter, timeRange, selectedMonth, userSettings]);
 
   const activeModelFilter =
-    analytics && analytics.availableModels.includes(tableModelFilter) ? tableModelFilter : 'all';
+    analytics && analytics.tableAvailableModels.includes(tableModelFilter)
+      ? tableModelFilter
+      : 'all';
 
   const tableData = useMemo(() => {
-    if (!analytics) return { workspaces: [], chatsCount: 0 };
-    const tableSessions = filterSessions(analytics.filteredSessions, {
+    if (!snapshot || !analytics) {
+      return { workspaces: [], activeWorkspacesCount: 0, chatsCount: 0 };
+    }
+    const tableSessions = filterSessions(snapshot.sessions, {
+      toolFilter,
+      timeRange,
+      monthKey: analytics.effectiveMonthKey,
+      now: snapshot.serverNowMs ?? Date.now(),
+      trackingStartAt: userSettings.trackingStartAt,
       searchQuery: deferredSearchQuery,
       modelFilter: activeModelFilter,
+      preserveInactive: true,
     });
     const grouped = buildWorkspaceGroups(tableSessions);
+    const activeWorkspacesCount = grouped.filter((ws) => ws.turns > 0).length;
     return {
       workspaces: sortWorkspaceGroups(grouped, sortBy, sortDir),
+      activeWorkspacesCount,
       chatsCount: tableSessions.length,
     };
-  }, [analytics, deferredSearchQuery, activeModelFilter, sortBy, sortDir]);
+  }, [
+    snapshot,
+    analytics,
+    toolFilter,
+    timeRange,
+    userSettings.trackingStartAt,
+    deferredSearchQuery,
+    activeModelFilter,
+    sortBy,
+    sortDir,
+  ]);
 
   const dismissLegacyChats = async (chats: SessionStats[], isBulk = false) => {
     const legacyOnly = chats.filter((chat) => Boolean(chat.untrackedHistory));
@@ -1427,10 +1648,35 @@ export default function App() {
     });
   };
 
+  const periodBadgeLabel =
+    timeRange === 'month'
+      ? formatMonthLabel(analytics.effectiveMonthKey, 'short')
+      : timeRange === 'all'
+        ? 'All Time'
+        : timeRange.toUpperCase();
+  const isCurrentSelectedMonth =
+    timeRange === 'month' && analytics.effectiveMonthKey === analytics.currentMonthKey;
+  const prevMonthKey = shiftMonthKey(analytics.effectiveMonthKey, -1);
+  const nextMonthKey = shiftMonthKey(analytics.effectiveMonthKey, 1);
+  const canStepNextMonth = analytics.effectiveMonthKey < analytics.currentMonthKey;
+  const activeRangePillIdx = Math.max(
+    0,
+    DASHBOARD_TIME_RANGES.indexOf(timeRange === '30d' ? 'month' : timeRange)
+  );
+
+  const formatShortDayTick = (dayStr: string): string => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dayStr)) return dayStr;
+    const [y, m, d] = dayStr.split('-').map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  };
+
   const exportReport = (format: 'csv' | 'json') => {
     const dateStamp = new Date().toISOString().slice(0, 10);
-    const filename = `burnrate-${toolFilter}-${timeRange}-${dateStamp}.${format}`;
-    const exportDeleted = userSettings.includeDeletedInTotals ? analytics.trackedDeletedSessions : [];
+    const rangeSlug = timeRange === 'month' ? analytics.effectiveMonthKey : timeRange;
+    const filename = `burnrate-${toolFilter}-${rangeSlug}-${dateStamp}.${format}`;
+    const exportDeleted = userSettings.includeDeletedInTotals
+      ? analytics.allTrackedDeletedSessions
+      : [];
     const content =
       format === 'csv'
         ? workspacesToCsv(tableData.workspaces, currency, exportDeleted)
@@ -1440,6 +1686,7 @@ export default function App() {
             {
               toolFilter,
               timeRange,
+              monthKey: analytics.effectiveMonthKey,
               modelFilter: activeModelFilter,
               searchQuery,
               sortBy,
@@ -1467,7 +1714,7 @@ export default function App() {
   const renderModelCard = (m: (typeof analytics.modelData)[number], idx: number) => {
     const sharePct = analytics.totalTokens > 0 ? (m.tokens / analytics.totalTokens) * 100 : 0;
     const barColor = MODEL_COLORS[idx % MODEL_COLORS.length];
-    const promoActive = Boolean(m.rate && isPromoActive(m.rate));
+    const promoActive = Boolean(m.rate && isPromoActive(m.rate, analytics.periodRefIso));
     const curInput = m.rate ? (promoActive ? m.rate.input : (m.rate.standardInput ?? m.rate.input)) : 0;
     const curCache = m.rate
       ? promoActive
@@ -1619,15 +1866,19 @@ export default function App() {
 
             {m.orchestratorRoles ? (() => {
               const fb = getOrchestratorPhysicalFallbackKeys(m.normalizedModel);
-              const pRate = m.plannerRate || snapshot?.pricing?.models?.[fb.plannerKey];
-              const eRate = m.executorRate || snapshot?.pricing?.models?.[fb.executorKey];
+              const pRate =
+                m.plannerRate ||
+                resolveDisplayRateAt(fb.plannerKey, fb.plannerFallbackName, snapshot?.pricing, analytics.periodRefIso);
+              const eRate =
+                m.executorRate ||
+                resolveDisplayRateAt(fb.executorKey, 'Gemini 4 Hydrogen', snapshot?.pricing, analytics.periodRefIso);
               const renderRoleRateRow = (
                 roleName: string,
                 roleColorClass: string,
                 rateObj: ModelRate | undefined
               ) => {
                 if (!rateObj) return null;
-                const rolePromo = isPromoActive(rateObj);
+                const rolePromo = isPromoActive(rateObj, analytics.periodRefIso);
                 const rIn = rolePromo ? rateObj.input : (rateObj.standardInput ?? rateObj.input);
                 const rCache = rolePromo ? rateObj.cacheRead : (rateObj.standardCacheRead ?? rateObj.cacheRead);
                 const rOut = rolePromo ? rateObj.output : (rateObj.standardOutput ?? rateObj.output);
@@ -1942,23 +2193,26 @@ export default function App() {
                 aria-hidden="true"
                 className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/4)] rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] transition-transform duration-200 ease-out motion-reduce:transition-none"
                 style={{
-                  transform: `translateX(${(['24h', '7d', '30d', 'all'] as TimeRange[]).indexOf(timeRange) * 100}%)`,
+                  transform: `translateX(${activeRangePillIdx * 100}%)`,
                 }}
               />
-              {(['24h', '7d', '30d', 'all'] as TimeRange[]).map((range) => (
-                <button
-                  type="button"
-                  key={range}
-                  onClick={() => selectTimeRange(range)}
-                  className={`relative z-10 px-1.5 sm:px-2 xl:px-2.5 py-1 rounded-md uppercase font-medium whitespace-nowrap text-center transition-colors duration-200 cursor-pointer ${
-                    timeRange === range
-                      ? 'text-[var(--accent-teal)] font-semibold'
-                      : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
-                  }`}
-                >
-                  {range}
-                </button>
-              ))}
+              {DASHBOARD_TIME_RANGES.map((range) => {
+                const isSelected = range === 'month' ? timeRange === 'month' || timeRange === '30d' : timeRange === range;
+                return (
+                  <button
+                    type="button"
+                    key={range}
+                    onClick={() => selectTimeRange(range)}
+                    className={`relative z-10 px-1.5 sm:px-2 xl:px-2.5 py-1 rounded-md uppercase font-medium whitespace-nowrap text-center transition-colors duration-200 cursor-pointer ${
+                      isSelected
+                        ? 'text-[var(--accent-teal)] font-semibold'
+                        : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    {range === 'month' ? 'Month' : range}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Currency Toggle ($ USD / € EUR) */}
@@ -2205,6 +2459,130 @@ export default function App() {
           </div>
         )}
 
+        {/* Month-by-Month Navigator & Plan Comparison Strip */}
+        {timeRange === 'month' && (
+          <div
+            style={{ order: -1 }}
+            className="glass-panel-overflow rounded-xl px-3 sm:px-4 py-2 relative z-30 flex flex-wrap items-center justify-between gap-2 animate-burn-fade-up"
+          >
+            <div ref={monthMenuRef} className="relative flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center rounded-lg glass-control p-0.5">
+                <button
+                  type="button"
+                  onClick={() => selectMonthKey(prevMonthKey)}
+                  aria-label={`Previous month (${formatMonthLabel(prevMonthKey, 'short')})`}
+                  title={`Previous month (${formatMonthLabel(prevMonthKey, 'short')})`}
+                  className="h-7 w-7 rounded-md hover:bg-[var(--table-hover)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] inline-flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsMonthMenuOpen((prev) => !prev)}
+                  aria-haspopup="listbox"
+                  aria-expanded={isMonthMenuOpen}
+                  aria-label="Select billing month"
+                  className="h-7 px-2.5 rounded-md hover:bg-[var(--table-hover)] text-xs font-mono font-semibold text-[var(--ink-primary)] inline-flex items-center gap-1.5 transition-colors cursor-pointer select-none"
+                >
+                  <Calendar className="w-3.5 h-3.5 text-[var(--accent-teal)] shrink-0" />
+                  <span>{formatMonthLabel(analytics.effectiveMonthKey, 'long')}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-[var(--ink-tertiary)] transition-transform duration-150 ${
+                      isMonthMenuOpen ? 'rotate-180 text-[var(--accent-teal)]' : ''
+                    }`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  disabled={!canStepNextMonth}
+                  onClick={() => selectMonthKey(nextMonthKey)}
+                  aria-label={
+                    canStepNextMonth
+                      ? `Next month (${formatMonthLabel(nextMonthKey, 'short')})`
+                      : 'Already at current month'
+                  }
+                  title={
+                    canStepNextMonth
+                      ? `Next month (${formatMonthLabel(nextMonthKey, 'short')})`
+                      : 'Already at current month'
+                  }
+                  className="h-7 w-7 rounded-md hover:bg-[var(--table-hover)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {!isCurrentSelectedMonth && (
+                <button
+                  type="button"
+                  onClick={() => selectMonthKey(analytics.currentMonthKey)}
+                  className="h-8 px-2.5 rounded-lg bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] text-[var(--accent-teal)] text-[11px] font-mono font-medium hover:brightness-110 transition-all cursor-pointer"
+                >
+                  Back to current month
+                </button>
+              )}
+
+              {isMonthMenuOpen && (
+                <div
+                  role="listbox"
+                  aria-label="Billing months"
+                  className="absolute top-full left-0 mt-1.5 z-40 min-w-[270px] max-h-72 overflow-y-auto rounded-xl glass-popover p-1 space-y-0.5 animate-burn-expand"
+                >
+                  {analytics.monthlyHistory.map((m) => {
+                    const isSelected = m.monthKey === analytics.effectiveMonthKey;
+                    return (
+                      <button
+                        key={m.monthKey}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        onClick={() => selectMonthKey(m.monthKey)}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs font-mono tabular flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] border border-[var(--accent-teal-border)] font-semibold'
+                            : 'text-[var(--ink-secondary)] hover:bg-[var(--table-hover)] hover:text-[var(--ink-primary)] border border-transparent'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          {isSelected ? (
+                            <Check className="w-3 h-3 text-[var(--accent-teal)] shrink-0" />
+                          ) : (
+                            <span className="w-3 shrink-0" />
+                          )}
+                          <span>{m.label}</span>
+                        </span>
+                        <span className="text-[11px] text-[var(--ink-tertiary)] truncate">
+                          <span className="text-[var(--ink-primary)] font-medium">
+                            {formatMoney(m.costUSD, currency)}
+                          </span>
+                          {' · '}
+                          {formatTokens(m.tokens)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="text-[11px] font-mono tabular text-[var(--ink-tertiary)] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span>
+                Plan <span className="text-[var(--ink-primary)] font-medium">{formatDisplayCurrencyAmount(displayedSub, currency)}/mo</span>
+              </span>
+              <span>·</span>
+              <span>
+                {formatMonthLabel(analytics.effectiveMonthKey, 'short')}{' '}
+                <span className="text-[var(--accent-teal)] font-semibold">
+                  {formatMoney(analytics.totalCostUSD, currency)}
+                </span>{' '}
+                <span>({displayedSub > 0 ? `${subMultiplier}x` : 'PAYG'})</span>
+              </span>
+              <span>·</span>
+              <span className="text-[var(--ink-secondary)]">{formatTokens(analytics.totalTokens)} tok</span>
+            </div>
+          </div>
+        )}
+
         {/* 4 KPI Cards */}
         {!hiddenSections.has('kpis') && (
         <section
@@ -2214,8 +2592,8 @@ export default function App() {
           {/* Card 1: Estimated API Spend & Plan Comparison */}
           <div className="glass-panel glass-interactive rounded-2xl p-5 flex flex-col">
             <div className="flex items-center justify-between gap-2 mb-3">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)]">
-                API Equivalent Spend
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)] truncate">
+                API Spend · {periodBadgeLabel}
               </span>
               <div className="p-2 rounded-xl bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] text-[var(--accent-teal)] shrink-0">
                 <DollarSign className="w-4 h-4" />
@@ -2287,7 +2665,9 @@ export default function App() {
               </div>
               <div className="flex flex-wrap items-center justify-end gap-1 pt-0.5 text-[10.5px] font-mono tabular">
                 <span className="text-[var(--ink-tertiary)]">
-                  Today {formatMoney(analytics.projection.todayUSD, currency)}
+                  {timeRange === 'month' && !isCurrentSelectedMonth
+                    ? `${analytics.activeDaysInPeriod} active ${analytics.activeDaysInPeriod === 1 ? 'day' : 'days'} · Avg ${formatMoney(analytics.totalCostUSD / Math.max(1, getMonthWindowBounds(analytics.effectiveMonthKey)?.daysInMonth || 30), currency)}/d`
+                    : `Today ${formatMoney(analytics.projection.todayUSD, currency)}`}
                 </span>
               </div>
             </div>
@@ -2296,8 +2676,8 @@ export default function App() {
           {/* Card 2: Total Tokens */}
           <div className="glass-panel glass-interactive rounded-2xl p-5 flex flex-col">
             <div className="flex items-center justify-between gap-2 mb-3">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)]">
-                Total Tokens
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)] truncate">
+                Total Tokens · {periodBadgeLabel}
               </span>
               <div className="p-2 rounded-xl bg-[var(--accent-sky-soft)] border border-[var(--accent-sky-border)] text-[var(--tool-antigravity)] shrink-0">
                 <Cpu className="w-4 h-4" />
@@ -2403,7 +2783,7 @@ export default function App() {
                   <span className="text-3xl font-bold font-mono tabular tracking-tight text-[var(--ink-primary)]">
                     {analytics.totalSessionsCount}
                   </span>
-                  {analytics.deletedSessionsCount > 0 && (
+                  {analytics.allDeletedSessionsCount > 0 && (
                     <button
                       type="button"
                       onClick={() => setIsDeletedModalOpen(true)}
@@ -2411,7 +2791,7 @@ export default function App() {
                       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--accent-rose-soft)] text-[var(--accent-rose)] border border-[var(--accent-rose-border)] hover:brightness-110 font-mono text-[10px] transition-all cursor-pointer"
                     >
                       <Trash2 className="w-2.5 h-2.5" />
-                      +{analytics.deletedSessionsCount} deleted
+                      +{analytics.allDeletedSessionsCount} deleted
                     </button>
                   )}
                   {analytics.deltas && (
@@ -2447,16 +2827,16 @@ export default function App() {
         >
           {/* Daily Burn Rate Timeline (2 cols) */}
           <div className="lg:col-span-2 glass-panel rounded-2xl p-5 flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <div className="flex flex-wrap items-start justify-between gap-2 mb-4">
               <div>
                 <h2 className="text-sm font-semibold text-[var(--ink-primary)] flex items-center gap-2">
                   <TrendingUp className="w-4 h-4 text-[var(--accent-teal)]" />
-                  Daily API Burn Rate ({currency})
+                  Daily API Burn ({dailyChartMetric === 'cost' ? currency : 'Tokens'}) · {periodBadgeLabel}
                 </h2>
                 <p className="text-xs text-[var(--ink-tertiary)] mt-0.5">
                   {toolFilter === 'all'
-                    ? 'Independent equivalent API spend curves across Antigravity, Claude Code & Codex CLI'
-                    : `Equivalent API spend over time for ${
+                    ? 'Daily equivalent API spend & token usage across Antigravity, Claude Code & Codex CLI'
+                    : `Daily spend & tokens for ${
                         toolFilter === 'antigravity'
                           ? 'Antigravity CLI'
                           : toolFilter === 'claude'
@@ -2465,7 +2845,61 @@ export default function App() {
                       }`}
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs font-mono">
+                {timeRange === 'month' && (
+                  <div className="inline-flex items-center rounded-lg glass-control p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => selectMonthKey(prevMonthKey)}
+                      aria-label={`Previous month (${formatMonthLabel(prevMonthKey, 'short')})`}
+                      className="h-6 w-6 rounded hover:bg-[var(--table-hover)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] inline-flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3 h-3" />
+                    </button>
+                    <span className="px-1.5 text-[var(--ink-primary)] font-medium whitespace-nowrap">
+                      {formatMonthLabel(analytics.effectiveMonthKey, 'short')}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!canStepNextMonth}
+                      onClick={() => selectMonthKey(nextMonthKey)}
+                      aria-label={`Next month (${formatMonthLabel(nextMonthKey, 'short')})`}
+                      className="h-6 w-6 rounded hover:bg-[var(--table-hover)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                    >
+                      <ChevronRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  className="inline-flex items-center rounded-lg glass-control p-0.5 text-[11px]"
+                  role="group"
+                  aria-label="Daily chart metric"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setDailyChartMetric('cost')}
+                    className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                      dailyChartMetric === 'cost'
+                        ? 'bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] font-semibold border border-[var(--accent-teal-border)]'
+                        : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] border border-transparent'
+                    }`}
+                  >
+                    Cost
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDailyChartMetric('tokens')}
+                    className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                      dailyChartMetric === 'tokens'
+                        ? 'bg-[var(--accent-sky-soft)] text-[var(--tool-antigravity)] font-semibold border border-[var(--accent-sky-border)]'
+                        : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] border border-transparent'
+                    }`}
+                  >
+                    Tokens
+                  </button>
+                </div>
+
                 {(toolFilter === 'all' || toolFilter === 'antigravity') && (
                   <span className="flex items-center gap-1.5 text-[var(--tool-antigravity)] font-medium">
                     <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--tool-antigravity)' }} /> Antigravity
@@ -2487,7 +2921,7 @@ export default function App() {
             <div className="h-64 w-full">
               {analytics.timelineData.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-xs text-[var(--ink-tertiary)] font-mono">
-                  No activity recorded for this filter window.
+                  No activity recorded for {periodBadgeLabel}.
                 </div>
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
@@ -2511,6 +2945,8 @@ export default function App() {
                       dataKey="date"
                       stroke="var(--ink-tertiary)"
                       tick={{ fill: 'var(--ink-tertiary)', fontSize: 11 }}
+                      tickFormatter={formatShortDayTick}
+                      minTickGap={16}
                       tickLine={false}
                       axisLine={false}
                     />
@@ -2519,32 +2955,73 @@ export default function App() {
                       tick={{ fill: 'var(--ink-tertiary)', fontSize: 11 }}
                       tickLine={false}
                       axisLine={false}
-                      tickFormatter={(v) => `${currencySymbol}${(Number(v) * rateMultiplier).toFixed(0)}`}
+                      tickFormatter={(v) =>
+                        dailyChartMetric === 'cost'
+                          ? `${currencySymbol}${(Number(v) * rateMultiplier).toFixed(0)}`
+                          : formatTokens(Number(v))
+                      }
                     />
                     <Tooltip
-                      contentStyle={{
-                        backgroundColor: 'var(--bg-tooltip)',
-                        borderColor: 'var(--border-strong)',
-                        borderRadius: '0.75rem',
-                        fontSize: '12px',
-                        fontFamily: '"JetBrains Mono", monospace',
-                        color: 'var(--ink-primary)',
-                        boxShadow: '0 12px 28px -8px var(--header-shadow)',
+                      content={({ active, payload }) => {
+                        const row = payload?.[0]?.payload as (typeof analytics.timelineData)[number] | undefined;
+                        if (!active || !row) return null;
+                        return (
+                          <div
+                            className="rounded-xl border px-3 py-2 text-[11px] font-mono tabular space-y-1.5"
+                            style={{
+                              backgroundColor: 'var(--bg-tooltip)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--ink-primary)',
+                              boxShadow: '0 12px 28px -8px var(--header-shadow)',
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-4 border-b border-[var(--border-hairline)] pb-1">
+                              <span className="font-semibold">{row.date}</span>
+                              <span className="text-[var(--ink-secondary)]">
+                                <span className="text-[var(--accent-teal)] font-semibold">
+                                  {formatMoney(row.totalUSD, currency)}
+                                </span>
+                                {' · '}
+                                {formatTokens(row.tokens)} tok
+                              </span>
+                            </div>
+                            <div className="space-y-0.5">
+                              {(toolFilter === 'all' || toolFilter === 'antigravity') && (
+                                <div className="flex items-center justify-between gap-4">
+                                  <span style={{ color: 'var(--tool-antigravity)' }}>Antigravity CLI</span>
+                                  <span>
+                                    <span className="font-semibold">{formatMoney(row.antigravityUSD, currency)}</span>
+                                    <span className="text-[var(--ink-tertiary)]"> · {formatTokens(row.antigravityTokens)}</span>
+                                  </span>
+                                </div>
+                              )}
+                              {(toolFilter === 'all' || toolFilter === 'claude') && (
+                                <div className="flex items-center justify-between gap-4">
+                                  <span style={{ color: 'var(--tool-claude)' }}>Claude Code</span>
+                                  <span>
+                                    <span className="font-semibold">{formatMoney(row.claudeUSD, currency)}</span>
+                                    <span className="text-[var(--ink-tertiary)]"> · {formatTokens(row.claudeTokens)}</span>
+                                  </span>
+                                </div>
+                              )}
+                              {(toolFilter === 'all' || toolFilter === 'codex') && (
+                                <div className="flex items-center justify-between gap-4">
+                                  <span style={{ color: 'var(--tool-codex)' }}>Codex CLI</span>
+                                  <span>
+                                    <span className="font-semibold">{formatMoney(row.codexUSD, currency)}</span>
+                                    <span className="text-[var(--ink-tertiary)]"> · {formatTokens(row.codexTokens)}</span>
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
                       }}
-                      labelStyle={{ color: 'var(--ink-primary)', fontWeight: 600, marginBottom: '2px' }}
-                      formatter={(val: number, name: string) => [
-                        formatMoney(Number(val), currency),
-                        name === 'antigravityUSD'
-                          ? 'Antigravity CLI'
-                          : name === 'claudeUSD'
-                            ? 'Claude Code'
-                            : 'Codex CLI',
-                      ]}
                     />
                     {(toolFilter === 'all' || toolFilter === 'antigravity') && (
                       <Area
                         type="monotone"
-                        dataKey="antigravityUSD"
+                        dataKey={dailyChartMetric === 'cost' ? 'antigravityUSD' : 'antigravityTokens'}
                         stroke="var(--tool-antigravity)"
                         strokeWidth={2}
                         fillOpacity={1}
@@ -2554,7 +3031,7 @@ export default function App() {
                     {(toolFilter === 'all' || toolFilter === 'claude') && (
                       <Area
                         type="monotone"
-                        dataKey="claudeUSD"
+                        dataKey={dailyChartMetric === 'cost' ? 'claudeUSD' : 'claudeTokens'}
                         stroke="var(--tool-claude)"
                         strokeWidth={2}
                         fillOpacity={1}
@@ -2564,7 +3041,7 @@ export default function App() {
                     {(toolFilter === 'all' || toolFilter === 'codex') && (
                       <Area
                         type="monotone"
-                        dataKey="codexUSD"
+                        dataKey={dailyChartMetric === 'cost' ? 'codexUSD' : 'codexTokens'}
                         stroke="var(--tool-codex)"
                         strokeWidth={2}
                         fillOpacity={1}
@@ -2582,7 +3059,7 @@ export default function App() {
             <div className="mb-4">
               <h2 className="text-sm font-semibold text-[var(--ink-primary)] flex items-center gap-2">
                 <Database className="w-4 h-4 text-[var(--tool-antigravity)]" />
-                Cost by Model ({currency})
+                Cost by Model ({currency}) · {periodBadgeLabel}
               </h2>
               <p className="text-xs text-[var(--ink-tertiary)] mt-0.5">
                 Distribution across Gemini, Claude &amp; Codex models
@@ -2592,7 +3069,7 @@ export default function App() {
             <div className="h-64 w-full overflow-y-auto overflow-x-hidden pr-1">
               {analytics.modelData.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-xs text-[var(--ink-tertiary)] font-mono">
-                  No model usage data available.
+                  No model usage recorded for {periodBadgeLabel}.
                 </div>
               ) : (
                 <div style={{ height: Math.max(256, analytics.modelData.length * 36), width: '100%' }}>
@@ -2753,11 +3230,13 @@ export default function App() {
             <div>
               <h2 className="text-sm font-semibold text-[var(--ink-primary)] flex items-center gap-2">
                 <Activity className="w-4 h-4 text-[var(--accent-teal)]" />
-                Live Sessions &amp; Workspaces
+                Live Sessions &amp; Workspaces · {periodBadgeLabel}
               </h2>
               <div className="text-xs text-[var(--ink-tertiary)] mt-0.5 flex flex-wrap items-center gap-1.5">
                 <span>
-                  Real-time telemetry grouped by workspace ({tableData.workspaces.length} workspaces · {tableData.chatsCount} chats)
+                  {timeRange === 'all'
+                    ? `Real-time telemetry grouped by workspace (${tableData.workspaces.length} workspaces · ${tableData.chatsCount} chats)`
+                    : `All workspaces shown · Usage for ${periodBadgeLabel} (${tableData.activeWorkspacesCount}/${tableData.workspaces.length} active · ${tableData.chatsCount} chats)`}
                 </span>
                 {hasTableFilters && (
                   <>
@@ -2803,7 +3282,7 @@ export default function App() {
                 value={activeModelFilter}
                 options={[
                   { value: 'all', label: 'All models' },
-                  ...analytics.availableModels.map((modelName) => ({
+                  ...analytics.tableAvailableModels.map((modelName) => ({
                     value: modelName,
                     label: modelName,
                   })),
@@ -2848,9 +3327,9 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setIsDeletedModalOpen(true)}
-                  title="Inspect deleted chats and their preserved API cost"
+                  title="Inspect all deleted chats and their preserved API cost"
                   className={`h-8 px-2.5 rounded-lg border text-xs font-mono flex items-center gap-1.5 transition-colors cursor-pointer select-none ${
-                    analytics.deletedSessionsCount > 0
+                    analytics.allDeletedSessionsCount > 0
                       ? 'bg-[var(--accent-rose-soft)] border-[var(--accent-rose-border)] text-[var(--accent-rose)] hover:brightness-110'
                       : 'glass-control text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]'
                   }`}
@@ -2859,16 +3338,16 @@ export default function App() {
                   <span>Deleted</span>
                   <span
                     className={`px-1 rounded text-[10px] tabular ${
-                      analytics.deletedSessionsCount > 0
+                      analytics.allDeletedSessionsCount > 0
                         ? 'bg-[var(--accent-rose-soft)] text-[var(--accent-rose)] font-semibold'
                         : 'bg-[var(--track-bg)] text-[var(--ink-secondary)]'
                     }`}
                   >
-                    {analytics.deletedSessionsCount}
+                    {analytics.allDeletedSessionsCount}
                   </span>
-                  {analytics.deletedCostUSD > 0 && (
+                  {analytics.allDeletedCostUSD > 0 && (
                     <span className="text-[10px] text-[var(--accent-teal)] font-semibold hidden sm:inline tabular">
-                      {formatMoney(analytics.deletedCostUSD, currency)}
+                      {formatMoney(analytics.allDeletedCostUSD, currency)}
                     </span>
                   )}
                 </button>
@@ -2876,7 +3355,10 @@ export default function App() {
                   <button
                     key={fmt}
                     type="button"
-                    disabled={tableData.workspaces.length === 0}
+                    disabled={
+                      tableData.workspaces.length === 0 &&
+                      !(userSettings.includeDeletedInTotals && analytics.allTrackedDeletedCount > 0)
+                    }
                     onClick={() => exportReport(fmt)}
                     title={`Export ${hasTableFilters ? 'filtered & sorted' : 'sorted'} report (${tableData.workspaces.length} workspaces, ${currency}) as ${fmt.toUpperCase()}`}
                     className="h-8 px-2.5 rounded-lg glass-control hover:border-[var(--border-strong)] hover:bg-[var(--table-hover)] text-xs font-mono text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] flex items-center gap-1.5 transition-colors cursor-pointer select-none disabled:opacity-40 disabled:cursor-not-allowed"
@@ -3011,11 +3493,23 @@ export default function App() {
                         {formatTokens(ws.totalTokens)}
                       </td>
 
-                      <td className="py-2.5 px-2 xl:px-2.5 whitespace-nowrap text-right font-mono tabular text-[var(--tool-claude)] text-[11px] xl:text-xs">
+                      <td
+                        className={`py-2.5 px-2 xl:px-2.5 whitespace-nowrap text-right font-mono tabular text-[11px] xl:text-xs ${
+                          ws.cacheSavingsUSD > 0
+                            ? 'text-[var(--tool-claude)]'
+                            : 'text-[var(--ink-tertiary)]'
+                        }`}
+                      >
                         {formatMoney(ws.cacheSavingsUSD, currency)}
                       </td>
 
-                      <td className="py-2.5 px-2 xl:px-3 whitespace-nowrap text-right font-mono tabular font-semibold text-[var(--accent-teal)] text-[11px] xl:text-xs">
+                      <td
+                        className={`py-2.5 px-2 xl:px-3 whitespace-nowrap text-right font-mono tabular text-[11px] xl:text-xs ${
+                          ws.costUSD > 0
+                            ? 'font-semibold text-[var(--accent-teal)]'
+                            : 'text-[var(--ink-tertiary)]'
+                        }`}
+                      >
                         {formatMoney(ws.costUSD, currency)}
                       </td>
 
@@ -3094,8 +3588,13 @@ export default function App() {
 
                               <div className="space-y-2.5">
                                 {ws.chats.map((chat, chatIdx) => {
-                                  const chatKey = `${chat.source}-${chat.filePath}`;
+                                  const chatKey = `${chat.source}:${chat.sessionId}`;
                                   const isChatExpanded = expandedChats.has(chatKey);
+                                  const isEmptyCreatedChat =
+                                    chat.turns === 0 &&
+                                    (chat.primaryModel === 'none' || chat.primaryModelLabel === '—');
+                                  const hasCustomChatTitle =
+                                    Boolean(chat.sessionTitle) && chat.sessionTitle !== chat.sessionId;
                                   const chatModels = getSessionModelBreakdown(chat.turnHistory);
                                   const groupedChatModels = groupChatModelsForDisplay(chatModels);
                                   const subagentSummary = getSessionSubagentBreakdown(chat.turnHistory);
@@ -3149,8 +3648,36 @@ export default function App() {
                                               className="text-xs font-medium text-[var(--ink-primary)] min-w-0 flex-1 sm:flex-initial truncate max-w-full sm:max-w-[380px] lg:max-w-[480px]"
                                               title={`${chat.sessionTitle || chat.sessionId} (${chat.sessionId})`}
                                             >
-                                              {chat.sessionTitle || chat.sessionId}
+                                              {isEmptyCreatedChat && !hasCustomChatTitle ? (
+                                                <>
+                                                  <span className="text-[var(--ink-secondary)]">Untitled chat</span>{' '}
+                                                  <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
+                                                    ({chat.sessionId.slice(0, 8)})
+                                                  </span>
+                                                </>
+                                              ) : (
+                                                chat.sessionTitle || chat.sessionId
+                                              )}
                                             </span>
+
+                                            {chat.forkedFromId && (
+                                              <span
+                                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] text-[10px] font-mono text-[var(--accent-teal)] shrink-0"
+                                                title={`Forked from ${chat.forkedFromId}`}
+                                              >
+                                                <GitFork className="w-2.5 h-2.5 shrink-0" />
+                                                Fork
+                                              </span>
+                                            )}
+
+                                            {isEmptyCreatedChat && (
+                                              <span
+                                                className="inline-flex items-center px-1.5 py-0.5 rounded-md glass-subcard text-[10px] font-mono text-[var(--ink-tertiary)] shrink-0"
+                                                title="Chat created with 0 turns so far"
+                                              >
+                                                Empty
+                                              </span>
+                                            )}
 
                                             {(() => {
                                               const regularSubs = subagentSummary.subagents.filter(
@@ -3230,6 +3757,22 @@ export default function App() {
 
                                         {/* Models used in this chat */}
                                         {(() => {
+                                          if (groupedChatModels.length === 0) {
+                                            return (
+                                              <div className="flex flex-wrap items-center gap-1.5 pl-0 sm:pl-6 text-[10.5px] font-mono text-[var(--ink-tertiary)]">
+                                                <Cpu className="w-3 h-3 text-[var(--ink-tertiary)]" />
+                                                {isEmptyCreatedChat ? (
+                                                  <span>Created · 0 turns yet</span>
+                                                ) : (
+                                                  <>
+                                                    <span>{chat.primaryModelLabel}</span>
+                                                    <span>·</span>
+                                                    <span>No usage in {periodBadgeLabel}</span>
+                                                  </>
+                                                )}
+                                              </div>
+                                            );
+                                          }
                                           const previewGroups = groupedChatModels.slice(0, 3);
                                           const extraGroups = groupedChatModels.slice(3);
                                           return (
@@ -3241,10 +3784,11 @@ export default function App() {
                                               {previewGroups.map((g) => {
                                                 const costShare =
                                                   chat.costUSD > 0 ? (g.costUSD / chat.costUSD) * 100 : 0;
-                                                const modelRate = findModelRate(
+                                                const modelRate = resolveDisplayRateAt(
                                                   g.normalizedModel,
                                                   g.modelLabel,
-                                                  snapshot?.pricing
+                                                  snapshot?.pricing,
+                                                  analytics.periodRefIso
                                                 );
                                                 const variantTooltip =
                                                   g.variants.length > 1
@@ -3282,7 +3826,7 @@ export default function App() {
                                                         {g.variants.length} tiers
                                                       </span>
                                                     ) : null}
-                                                    {isPromoActive(modelRate) && (
+                                                    {isPromoActive(modelRate, analytics.periodRefIso) && (
                                                       <span
                                                         className="px-1 py-0 rounded text-[9px] font-semibold bg-[var(--accent-amber-soft)] text-[var(--accent-amber)] border border-[var(--accent-amber-border)]"
                                                         title={modelRate?.promoNote || 'Active promotional rate'}
@@ -3598,13 +4142,26 @@ export default function App() {
                                                     </tr>
                                                   </thead>
                                                   <tbody className="tabular-nums">
+                                                    {groupedChatModels.length === 0 && (
+                                                      <tr>
+                                                        <td
+                                                          colSpan={9}
+                                                          className="py-4 px-3 text-center text-[11px] font-mono text-[var(--ink-tertiary)]"
+                                                        >
+                                                          {isEmptyCreatedChat
+                                                            ? 'Empty chat — created with 0 turns (no model usage yet).'
+                                                            : `No model usage recorded in ${periodBadgeLabel} (primary model: ${chat.primaryModelLabel}).`}
+                                                        </td>
+                                                      </tr>
+                                                    )}
                                                     {groupedChatModels.map((g, idx) => {
                                                       const costShare =
                                                         chat.costUSD > 0 ? (g.costUSD / chat.costUSD) * 100 : 0;
-                                                      const modelRate = findModelRate(
+                                                      const modelRate = resolveDisplayRateAt(
                                                         g.normalizedModel,
                                                         g.modelLabel,
-                                                        snapshot?.pricing
+                                                        snapshot?.pricing,
+                                                        analytics.periodRefIso
                                                       );
                                                       const rowKey = `${chatKey}::${g.groupKey}`;
                                                       const canExpandGroup =
@@ -3684,7 +4241,7 @@ export default function App() {
                                                                     ))}
                                                                   </span>
                                                                 ) : null}
-                                                                {isPromoActive(modelRate) && (
+                                                                {isPromoActive(modelRate, analytics.periodRefIso) && (
                                                                   <span
                                                                     className="px-1.5 py-0 rounded text-[9px] font-mono font-semibold bg-[var(--accent-amber-soft)] text-[var(--accent-amber)] border border-[var(--accent-amber-border)] shrink-0"
                                                                     title={
@@ -4283,12 +4840,12 @@ export default function App() {
       <DeletedChatsModal
         isOpen={isDeletedModalOpen}
         onClose={() => setIsDeletedModalOpen(false)}
-        deletedSessions={analytics.deletedSessions}
-        trackedDeletedCount={analytics.trackedDeletedCount}
-        legacyDeletedCount={analytics.legacyDeletedCount}
-        deletedCostUSD={analytics.deletedCostUSD}
-        deletedTokens={analytics.deletedTokens}
-        deletedCacheSavingsUSD={analytics.deletedCacheSavingsUSD}
+        deletedSessions={analytics.allDeletedSessions}
+        trackedDeletedCount={analytics.allTrackedDeletedCount}
+        legacyDeletedCount={analytics.allLegacyDeletedCount}
+        deletedCostUSD={analytics.allDeletedCostUSD}
+        deletedTokens={analytics.allDeletedTokens}
+        deletedCacheSavingsUSD={analytics.allDeletedCacheSavingsUSD}
         dismissedLegacyCount={snapshot.dismissedLegacyCount || 0}
         includeDeletedInTotals={userSettings.includeDeletedInTotals}
         hooksStatus={snapshot.hooksStatus}

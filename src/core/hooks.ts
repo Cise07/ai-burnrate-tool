@@ -23,13 +23,21 @@ function resolveHooksHomeDir(): string | null {
   return os.homedir();
 }
 
+function quoteCliEntryForShell(cliEntry: string): string {
+  const normalized = cliEntry.replace(/\\/g, '/');
+  if (process.platform === 'win32') {
+    return normalized.replace(/"/g, '');
+  }
+  return normalized.replace(/(["$`\\])/g, '\\$1');
+}
+
 export function getSyncLedgerCommand(): string {
-  const cliEntry = path.join(getPackageRoot(), 'dist', 'cli', 'index.js').replace(/\\/g, '/');
+  const cliEntry = quoteCliEntryForShell(path.join(getPackageRoot(), 'dist', 'cli', 'index.js'));
   return `node "${cliEntry}" --sync-ledger`;
 }
 
 export function getClaudeStatuslineCommand(): string {
-  const cliEntry = path.join(getPackageRoot(), 'dist', 'cli', 'index.js').replace(/\\/g, '/');
+  const cliEntry = quoteCliEntryForShell(path.join(getPackageRoot(), 'dist', 'cli', 'index.js'));
   return `node "${cliEntry}" --claude-statusline`;
 }
 

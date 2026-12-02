@@ -64,6 +64,7 @@ export interface ModelRate {
   standardOutput?: number;
   standardCacheRead?: number;
   standardCacheWrite?: number;
+  standardLongContext?: LongContextTier;
 }
 
 export interface RateSnapshot {
@@ -136,6 +137,7 @@ export interface SessionStats {
   cacheSavingsUSD: number;
   estimatedTurns: number;
   turnHistory: UsageTurn[];
+  forkedFromId?: string;
   deleted?: boolean;
   deletedAt?: string;
   untrackedHistory?: boolean;

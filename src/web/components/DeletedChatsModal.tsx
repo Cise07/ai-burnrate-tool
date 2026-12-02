@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Check,
+  Clock,
   Eye,
   EyeOff,
   FolderGit2,
@@ -246,7 +247,7 @@ export function DeletedChatsModal({
               Deleted Chats &amp; Preserved API Spend
             </h1>
             <p className="text-[11px] sm:text-xs text-[var(--ink-tertiary)] mt-0.5 leading-relaxed">
-              Removed chats stay out of active workspaces while preserving their spent API cost &amp; models.
+              Removed chats stay out of active workspaces while preserving their spent API cost &amp; models (always listed across all time periods).
             </p>
             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               <button
@@ -458,7 +459,7 @@ export function DeletedChatsModal({
               <div className="w-10 h-10 rounded-full glass-control flex items-center justify-center mx-auto text-[var(--ink-tertiary)]">
                 <Trash2 className="w-4 h-4" />
               </div>
-              <p className="text-xs font-medium text-[var(--ink-primary)]">No deleted chats in this filter</p>
+              <p className="text-xs font-medium text-[var(--ink-primary)]">No deleted chats archived yet</p>
               <p className="text-[11px] text-[var(--ink-tertiary)] max-w-sm mx-auto">
                 Whenever you delete a chat in Antigravity, Claude Code or Codex CLI, its API spend and models stay archived here automatically.
               </p>
@@ -493,10 +494,13 @@ export function DeletedChatsModal({
             </div>
           ) : (
             visibleDeletedSessions.map((chat) => {
-              const delTs = fmtPreciseDate(chat.deletedAt || chat.lastActiveAt);
+              const isLegacy = Boolean(chat.untrackedHistory);
+              const rawDeletedIso = chat.deletedAt || chat.lastActiveAt;
+              const delTs = fmtPreciseDate(rawDeletedIso);
+              const hasExactDeletedAt = Boolean(chat.deletedAt) && !isLegacy;
+              const createdTs = fmtPreciseDate(chat.startedAt);
               const chatModels = getSessionModelBreakdown(chat.turnHistory);
               const chatSubagents = getSessionSubagentBreakdown(chat.turnHistory).subagents;
-              const isLegacy = Boolean(chat.untrackedHistory);
               const chatKey = `${chat.source}:${chat.sessionId}`;
               const isDismissing = dismissingLegacyKeys.has(chatKey);
 
@@ -517,6 +521,21 @@ export function DeletedChatsModal({
                           {chat.sessionTitle || chat.sessionId}
                         </span>
                         <CompactSourceBadge source={chat.source} />
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--accent-rose-soft)] border border-[var(--accent-rose-border)] text-[10px] font-mono text-[var(--accent-rose)] whitespace-nowrap"
+                          title={
+                            hasExactDeletedAt
+                              ? `Deleted on ${delTs.date}${delTs.time ? ` at ${delTs.time}` : ''} (${fmtRelativeTime(rawDeletedIso)})`
+                              : `Deleted · last seen ${delTs.date}${delTs.time ? ` ${delTs.time}` : ''}`
+                          }
+                        >
+                          <Clock className="w-2.5 h-2.5 shrink-0" />
+                          <span>
+                            {hasExactDeletedAt ? 'Deleted' : 'Last seen'} {delTs.date}
+                            {delTs.time ? ` ${delTs.time}` : ''}
+                          </span>
+                          <span className="opacity-75">· {fmtRelativeTime(rawDeletedIso)}</span>
+                        </span>
                         {isLegacy && (
                           <span
                             className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[var(--accent-amber-soft)] text-[var(--accent-amber)] border border-[var(--accent-amber-border)] whitespace-nowrap"
@@ -542,13 +561,14 @@ export function DeletedChatsModal({
                             <span>{fmtTokens(chat.totalTokens)} tok</span>
                           </>
                         )}
-                        <span>•</span>
-                        <span
-                          className="text-[var(--accent-rose)]"
-                          title={`${isLegacy ? 'Last active' : 'Deleted'} ${delTs.date} ${delTs.time}`}
-                        >
-                          {isLegacy ? 'Last seen' : 'Deleted'} {fmtRelativeTime(chat.deletedAt || chat.lastActiveAt)} ({delTs.date})
-                        </span>
+                        {!isLegacy && createdTs.date !== '—' && (
+                          <>
+                            <span>•</span>
+                            <span title={`Started ${createdTs.date} ${createdTs.time}`}>
+                              Created {createdTs.date}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
 

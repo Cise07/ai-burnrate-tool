@@ -1,7 +1,7 @@
 import type { SessionStats, ToolSource, UsageTurn, UserSettings } from './types.js';
 
 export type ToolFilter = 'all' | ToolSource;
-export type TimeRange = '24h' | '7d' | '30d' | 'all';
+export type TimeRange = 'month' | '24h' | '7d' | '30d' | 'all';
 export type Currency = 'USD' | 'EUR';
 
 export const EUR_RATE = 0.92;
@@ -136,6 +136,125 @@ export function getTotalSubscriptionDisplayAmount(
   return getToolSubscriptionDisplayAmount(toolFilter, subscriptions[toolFilter], currency, eurRate);
 }
 
+export function toLocalDayKey(input: string | number | Date): string {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) {
+    return typeof input === 'string' ? input.slice(0, 10) : '';
+  }
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function getCurrentMonthKey(now = Date.now()): string {
+  const d = new Date(now);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  return `${yyyy}-${mm}`;
+}
+
+export function isValidMonthKey(raw?: string | null): boolean {
+  return typeof raw === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(raw.trim());
+}
+
+export function shiftMonthKey(monthKey: string, deltaMonths: number): string {
+  const trimmed = monthKey.trim();
+  if (!isValidMonthKey(trimmed)) return getCurrentMonthKey();
+  const [yStr, mStr] = trimmed.split('-');
+  const d = new Date(Number(yStr), Number(mStr) - 1 + deltaMonths, 1, 0, 0, 0, 0);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function formatMonthLabel(
+  monthKey: string,
+  style: 'short' | 'long' = 'short',
+  locale = 'en-US'
+): string {
+  const trimmed = monthKey.trim();
+  if (!isValidMonthKey(trimmed)) return monthKey;
+  const [yStr, mStr] = trimmed.split('-');
+  const d = new Date(Number(yStr), Number(mStr) - 1, 1, 0, 0, 0, 0);
+  return d.toLocaleDateString(locale, { month: style, year: 'numeric' });
+}
+
+export interface MonthWindowBounds {
+  startMs: number;
+  endMs: number;
+  year: number;
+  month: number;
+  daysInMonth: number;
+  label: string;
+  prevMonthKey: string;
+}
+
+export function getMonthWindowBounds(monthKey: string): MonthWindowBounds | null {
+  const trimmed = monthKey.trim();
+  if (!isValidMonthKey(trimmed)) return null;
+  const [yStr, mStr] = trimmed.split('-');
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const startMs = new Date(year, month - 1, 1, 0, 0, 0, 0).getTime();
+  const endMs = new Date(year, month, 1, 0, 0, 0, 0).getTime();
+  const daysInMonth = new Date(year, month, 0).getDate();
+  return {
+    startMs,
+    endMs,
+    year,
+    month,
+    daysInMonth,
+    label: formatMonthLabel(trimmed, 'short'),
+    prevMonthKey: shiftMonthKey(trimmed, -1),
+  };
+}
+
+export interface MonthSummaryItem {
+  monthKey: string;
+  label: string;
+  costUSD: number;
+  tokens: number;
+  turns: number;
+}
+
+export function computeMonthlyHistorySummaries(
+  sessions: SessionStats[],
+  now = Date.now()
+): MonthSummaryItem[] {
+  const currentKey = getCurrentMonthKey(now);
+  const buckets = new Map<string, { costUSD: number; tokens: number; turns: number }>();
+  let earliestKey = shiftMonthKey(currentKey, -1);
+
+  for (const s of sessions) {
+    if (s.untrackedHistory) continue;
+    for (const t of s.turnHistory) {
+      if (!t.timestamp) continue;
+      const mKey = toLocalDayKey(t.timestamp).slice(0, 7);
+      if (!isValidMonthKey(mKey)) continue;
+      if (mKey < earliestKey) earliestKey = mKey;
+      const cur = buckets.get(mKey) || { costUSD: 0, tokens: 0, turns: 0 };
+      cur.costUSD += t.costUSD;
+      cur.tokens += t.totalTokens;
+      cur.turns += 1;
+      buckets.set(mKey, cur);
+    }
+  }
+
+  const result: MonthSummaryItem[] = [];
+  let cursor = currentKey;
+  for (let guard = 0; guard < 120 && cursor >= earliestKey; guard++) {
+    const stats = buckets.get(cursor) || { costUSD: 0, tokens: 0, turns: 0 };
+    result.push({
+      monthKey: cursor,
+      label: formatMonthLabel(cursor, 'short'),
+      costUSD: stats.costUSD,
+      tokens: stats.tokens,
+      turns: stats.turns,
+    });
+    cursor = shiftMonthKey(cursor, -1);
+  }
+  return result;
+}
+
 export function getWindowDurationMs(timeRange: TimeRange): number {
   switch (timeRange) {
     case '24h':
@@ -144,6 +263,7 @@ export function getWindowDurationMs(timeRange: TimeRange): number {
       return 7 * 24 * 3600 * 1000;
     case '30d':
       return 30 * 24 * 3600 * 1000;
+    case 'month':
     case 'all':
       return 0;
   }
@@ -156,8 +276,16 @@ export function getCutoffMs(timeRange: TimeRange, now = Date.now()): number {
 
 export function getPreviousWindowBounds(
   timeRange: TimeRange,
-  now = Date.now()
+  now = Date.now(),
+  monthKey?: string
 ): { startMs: number; endMs: number; label: string } | null {
+  if (timeRange === 'month') {
+    const target = monthKey && isValidMonthKey(monthKey) ? monthKey.trim() : getCurrentMonthKey(now);
+    const prevBounds = getMonthWindowBounds(shiftMonthKey(target, -1));
+    return prevBounds
+      ? { startMs: prevBounds.startMs, endMs: prevBounds.endMs, label: prevBounds.label }
+      : null;
+  }
   const duration = getWindowDurationMs(timeRange);
   if (duration <= 0) return null;
   return {
@@ -548,137 +676,283 @@ export type WorkspaceSortField =
   | 'tool';
 export type SortDirection = 'asc' | 'desc';
 
+function turnMatchesModelFilter(t: UsageTurn, targetModel: string): boolean {
+  const displayLabel = getTurnDisplayModel(t).toLowerCase();
+  const physicalLabel = (t.modelLabel || t.normalizedModel || t.model || '').toLowerCase();
+  return displayLabel === targetModel || physicalLabel === targetModel;
+}
+
+function sessionMatchesSearchQuery(
+  session: Pick<
+    SessionStats,
+    | 'workspaceName'
+    | 'workspace'
+    | 'sessionTitle'
+    | 'primaryModelLabel'
+    | 'sessionId'
+    | 'source'
+    | 'forkedFromId'
+  >,
+  turns: UsageTurn[],
+  query: string
+): boolean {
+  return (
+    session.workspaceName.toLowerCase().includes(query) ||
+    session.workspace.toLowerCase().includes(query) ||
+    (session.sessionTitle || '').toLowerCase().includes(query) ||
+    session.primaryModelLabel.toLowerCase().includes(query) ||
+    session.sessionId.toLowerCase().includes(query) ||
+    session.source.toLowerCase().includes(query) ||
+    (Boolean(session.forkedFromId) &&
+      ('fork'.includes(query) || session.forkedFromId!.toLowerCase().includes(query))) ||
+    turns.some(
+      (t) =>
+        t.modelLabel.toLowerCase().includes(query) ||
+        t.normalizedModel.toLowerCase().includes(query) ||
+        t.model.toLowerCase().includes(query) ||
+        (t.orchestratorLabel || '').toLowerCase().includes(query) ||
+        (t.orchestratorRole || '').toLowerCase().includes(query) ||
+        (t.subagentName || '').toLowerCase().includes(query) ||
+        (t.subagentTitle || '').toLowerCase().includes(query)
+    )
+  );
+}
+
+function summarizeTurns(turns: UsageTurn[]): {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUSD: number;
+  cacheSavingsUSD: number;
+  estimatedTurns: number;
+  minTs: string;
+  maxTs: string;
+} {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let totalTokens = 0;
+  let costUSD = 0;
+  let cacheSavingsUSD = 0;
+  let estimatedTurns = 0;
+  let minTs = '';
+  let maxTs = '';
+
+  for (const t of turns) {
+    inputTokens += t.inputTokens;
+    outputTokens += t.outputTokens;
+    cacheReadTokens += t.cacheReadTokens;
+    cacheWriteTokens += t.cacheWriteTokens;
+    totalTokens += t.totalTokens;
+    costUSD += t.costUSD;
+    cacheSavingsUSD += t.cacheSavingsUSD;
+    if (t.estimated) estimatedTurns += 1;
+    if (t.timestamp) {
+      if (!minTs || t.timestamp < minTs) minTs = t.timestamp;
+      if (!maxTs || t.timestamp > maxTs) maxTs = t.timestamp;
+    }
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens,
+    costUSD,
+    cacheSavingsUSD,
+    estimatedTurns,
+    minTs,
+    maxTs,
+  };
+}
+
 export function filterSessions(
   sessions: SessionStats[],
   options: {
     toolFilter?: ToolFilter;
     timeRange?: TimeRange;
+    monthKey?: string;
+    now?: number;
     searchQuery?: string;
     modelFilter?: string;
     trackingStartAt?: TrackingStartMap;
+    preserveInactive?: boolean;
   } = {}
 ): SessionStats[] {
   const {
     toolFilter = 'all',
     timeRange = 'all',
+    monthKey,
+    now = Date.now(),
     searchQuery = '',
     modelFilter = 'all',
     trackingStartAt,
+    preserveInactive = false,
   } = options;
-  const cutoffMs = getCutoffMs(timeRange);
+  const resolvedMonthKey = monthKey && isValidMonthKey(monthKey) ? monthKey : getCurrentMonthKey(now);
+  const monthBounds = timeRange === 'month' ? getMonthWindowBounds(resolvedMonthKey) : null;
+  const cutoffMs = monthBounds ? monthBounds.startMs : getCutoffMs(timeRange, now);
+  const endMs = monthBounds ? monthBounds.endMs : Infinity;
   const query = searchQuery.trim().toLowerCase();
   const targetModel = modelFilter && modelFilter !== 'all' ? modelFilter.toLowerCase() : '';
   const filtered: SessionStats[] = [];
 
   for (const session of sessions) {
     if (toolFilter !== 'all' && session.source !== toolFilter) continue;
-    const effectiveCutoffMs = Math.max(cutoffMs, getToolCutoffMs(session.source, trackingStartAt));
+    const toolCutoffMs = getToolCutoffMs(session.source, trackingStartAt);
+    const effectiveCutoffMs = Math.max(cutoffMs, toolCutoffMs);
+    if (!preserveInactive && effectiveCutoffMs >= endMs) continue;
+    const hasTimeWindow = effectiveCutoffMs > 0 || Number.isFinite(endMs);
 
     if (session.untrackedHistory) {
       if (targetModel) continue;
-      if (effectiveCutoffMs > 0) {
+      if (hasTimeWindow) {
         const ts = new Date(session.deletedAt || session.lastActiveAt || session.startedAt).getTime();
-        if (Number.isNaN(ts) || ts < effectiveCutoffMs) continue;
+        if (Number.isNaN(ts) || ts < effectiveCutoffMs || ts >= endMs) continue;
       }
-      if (query) {
-        const matchesQuery =
-          session.workspaceName.toLowerCase().includes(query) ||
-          session.workspace.toLowerCase().includes(query) ||
-          (session.sessionTitle || '').toLowerCase().includes(query) ||
-          session.sessionId.toLowerCase().includes(query) ||
-          session.source.toLowerCase().includes(query);
-        if (!matchesQuery) continue;
-      }
+      if (query && !sessionMatchesSearchQuery(session, [], query)) continue;
       filtered.push(session);
       continue;
     }
 
-    let validTurns =
-      effectiveCutoffMs > 0
-        ? session.turnHistory.filter((t) => {
-            const ts = new Date(t.timestamp).getTime();
-            return !Number.isNaN(ts) && ts >= effectiveCutoffMs;
-          })
-        : session.turnHistory;
+    if (preserveInactive) {
+      if (session.turnHistory.length === 0) {
+        if (targetModel) continue;
+        if (toolCutoffMs > 0) {
+          const sessMs = new Date(session.lastActiveAt || session.startedAt).getTime();
+          if (Number.isNaN(sessMs) || sessMs < toolCutoffMs) continue;
+        }
+        if (
+          query &&
+          !sessionMatchesSearchQuery(session, [], query) &&
+          !'empty chat untitled'.includes(query)
+        ) {
+          continue;
+        }
+        filtered.push({
+          ...session,
+          turns: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 0,
+          costUSD: 0,
+          cacheSavingsUSD: 0,
+          estimatedTurns: 0,
+          turnHistory: [],
+        });
+        continue;
+      }
+
+      const trackedTurns =
+        toolCutoffMs > 0
+          ? session.turnHistory.filter((t) => {
+              const ts = new Date(t.timestamp).getTime();
+              return !Number.isNaN(ts) && ts >= toolCutoffMs;
+            })
+          : session.turnHistory;
+      if (toolCutoffMs > 0 && trackedTurns.length === 0) continue;
+      if (targetModel && !trackedTurns.some((t) => turnMatchesModelFilter(t, targetModel))) continue;
+      if (query && !sessionMatchesSearchQuery(session, trackedTurns, query)) continue;
+
+      let trackedMinTs = '';
+      let trackedMaxTs = '';
+      for (const t of trackedTurns) {
+        if (t.timestamp) {
+          if (!trackedMinTs || t.timestamp < trackedMinTs) trackedMinTs = t.timestamp;
+          if (!trackedMaxTs || t.timestamp > trackedMaxTs) trackedMaxTs = t.timestamp;
+        }
+      }
+      const trackedModels = getSessionModelBreakdown(trackedTurns);
+
+      let validTurns: UsageTurn[];
+      if (effectiveCutoffMs >= endMs) {
+        validTurns = [];
+      } else if (hasTimeWindow) {
+        validTurns = trackedTurns.filter((t) => {
+          const ts = new Date(t.timestamp).getTime();
+          return !Number.isNaN(ts) && ts >= effectiveCutoffMs && ts < endMs;
+        });
+      } else {
+        validTurns = trackedTurns;
+      }
+      if (targetModel) {
+        validTurns = validTurns.filter((t) => turnMatchesModelFilter(t, targetModel));
+      }
+
+      const totals = summarizeTurns(validTurns);
+      const periodModels = validTurns.length > 0 ? getSessionModelBreakdown(validTurns) : [];
+
+      filtered.push({
+        ...session,
+        primaryModel:
+          periodModels[0]?.normalizedModel ||
+          trackedModels[0]?.normalizedModel ||
+          session.primaryModel,
+        primaryModelLabel:
+          periodModels[0]?.modelLabel ||
+          trackedModels[0]?.modelLabel ||
+          session.primaryModelLabel,
+        turns: validTurns.length,
+        inputTokens: totals.inputTokens,
+        outputTokens: totals.outputTokens,
+        cacheReadTokens: totals.cacheReadTokens,
+        cacheWriteTokens: totals.cacheWriteTokens,
+        totalTokens: totals.totalTokens,
+        costUSD: totals.costUSD,
+        cacheSavingsUSD: totals.cacheSavingsUSD,
+        estimatedTurns: totals.estimatedTurns,
+        startedAt: trackedMinTs || session.startedAt,
+        lastActiveAt: trackedMaxTs || session.lastActiveAt,
+        turnHistory: validTurns,
+      });
+      continue;
+    }
+
+    let validTurns = hasTimeWindow
+      ? session.turnHistory.filter((t) => {
+          const ts = new Date(t.timestamp).getTime();
+          return !Number.isNaN(ts) && ts >= effectiveCutoffMs && ts < endMs;
+        })
+      : session.turnHistory;
 
     if (targetModel) {
-      validTurns = validTurns.filter((t) => {
-        const displayLabel = getTurnDisplayModel(t).toLowerCase();
-        const physicalLabel = (t.modelLabel || t.normalizedModel || t.model || '').toLowerCase();
-        return displayLabel === targetModel || physicalLabel === targetModel;
-      });
+      validTurns = validTurns.filter((t) => turnMatchesModelFilter(t, targetModel));
     }
 
     if (validTurns.length === 0) continue;
 
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheWriteTokens = 0;
-    let totalTokens = 0;
-    let costUSD = 0;
-    let cacheSavingsUSD = 0;
-    let estimatedTurns = 0;
-    let minTs = '';
-    let maxTs = '';
-
-    for (const t of validTurns) {
-      inputTokens += t.inputTokens;
-      outputTokens += t.outputTokens;
-      cacheReadTokens += t.cacheReadTokens;
-      cacheWriteTokens += t.cacheWriteTokens;
-      totalTokens += t.totalTokens;
-      costUSD += t.costUSD;
-      cacheSavingsUSD += t.cacheSavingsUSD;
-      if (t.estimated) estimatedTurns += 1;
-      if (t.timestamp) {
-        if (!minTs || t.timestamp < minTs) minTs = t.timestamp;
-        if (!maxTs || t.timestamp > maxTs) maxTs = t.timestamp;
-      }
-    }
-
+    const totals = summarizeTurns(validTurns);
     const modelBreakdown = getSessionModelBreakdown(validTurns);
     const chatPrimaryModel = modelBreakdown[0]?.modelLabel || session.primaryModelLabel;
     const chatPrimaryNormalized = modelBreakdown[0]?.normalizedModel || session.primaryModel;
-    const isTurnScoped = effectiveCutoffMs > 0 || Boolean(targetModel);
+    const isTurnScoped = hasTimeWindow || Boolean(targetModel);
 
     const scopedSession: SessionStats = {
       ...session,
       primaryModel: chatPrimaryNormalized,
       primaryModelLabel: chatPrimaryModel,
       turns: validTurns.length,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      totalTokens,
-      costUSD,
-      cacheSavingsUSD,
-      estimatedTurns,
-      startedAt: (isTurnScoped && minTs) || session.startedAt,
-      lastActiveAt: (isTurnScoped && maxTs) || session.lastActiveAt,
+      inputTokens: totals.inputTokens,
+      outputTokens: totals.outputTokens,
+      cacheReadTokens: totals.cacheReadTokens,
+      cacheWriteTokens: totals.cacheWriteTokens,
+      totalTokens: totals.totalTokens,
+      costUSD: totals.costUSD,
+      cacheSavingsUSD: totals.cacheSavingsUSD,
+      estimatedTurns: totals.estimatedTurns,
+      startedAt: (isTurnScoped && totals.minTs) || session.startedAt,
+      lastActiveAt: (isTurnScoped && totals.maxTs) || session.lastActiveAt,
       turnHistory: validTurns,
     };
 
-    if (query) {
-      const matchesQuery =
-        scopedSession.workspaceName.toLowerCase().includes(query) ||
-        scopedSession.workspace.toLowerCase().includes(query) ||
-        (scopedSession.sessionTitle || '').toLowerCase().includes(query) ||
-        scopedSession.primaryModelLabel.toLowerCase().includes(query) ||
-        scopedSession.sessionId.toLowerCase().includes(query) ||
-        scopedSession.source.toLowerCase().includes(query) ||
-        scopedSession.turnHistory.some(
-          (t) =>
-            t.modelLabel.toLowerCase().includes(query) ||
-            t.normalizedModel.toLowerCase().includes(query) ||
-            t.model.toLowerCase().includes(query) ||
-            (t.orchestratorLabel || '').toLowerCase().includes(query) ||
-            (t.orchestratorRole || '').toLowerCase().includes(query) ||
-            (t.subagentName || '').toLowerCase().includes(query) ||
-            (t.subagentTitle || '').toLowerCase().includes(query)
-        );
-      if (!matchesQuery) continue;
+    if (query && !sessionMatchesSearchQuery(scopedSession, scopedSession.turnHistory, query)) {
+      continue;
     }
 
     filtered.push(scopedSession);
@@ -771,6 +1045,21 @@ export function buildWorkspaceGroups(sessions: SessionStats[]): WorkspaceGroup[]
     const topByTurns = Array.from(entry.modelStats.entries()).sort(
       (a, b) => b[1].turns - a[1].turns || b[1].costUSD - a[1].costUSD
     );
+    const isPlaceholderModel = (label: string | undefined): boolean =>
+      !label || label === '—' || label === 'Unknown';
+    const distinctModels =
+      orderedModels.length > 0
+        ? orderedModels.map(([label]) => label)
+        : Array.from(
+            new Set(
+              entry.chats
+                .map((c) => c.primaryModelLabel)
+                .filter((label) => !isPlaceholderModel(label))
+            )
+          );
+    const fallbackChatModel = entry.chats
+      .map((c) => c.primaryModelLabel)
+      .find((label) => !isPlaceholderModel(label));
 
     const sources: ToolSource[] = [];
     if (entry.sourceSet.has('antigravity')) sources.push('antigravity');
@@ -793,8 +1082,8 @@ export function buildWorkspaceGroups(sessions: SessionStats[]): WorkspaceGroup[]
       cacheSavingsUSD: entry.cacheSavingsUSD,
       startedAt: entry.startedAt,
       lastActiveAt: entry.lastActiveAt,
-      primaryModelLabel: topByTurns[0]?.[0] || entry.chats[0]?.primaryModelLabel || 'Unknown',
-      distinctModels: orderedModels.map(([label]) => label),
+      primaryModelLabel: topByTurns[0]?.[0] || fallbackChatModel || '—',
+      distinctModels,
     });
   }
 
@@ -884,7 +1173,10 @@ export function sortWorkspaceGroups(
 }
 
 function escapeCsvCell(value: string | number): string {
-  const str = String(value ?? '');
+  let str = String(value ?? '');
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -915,6 +1207,7 @@ export function workspacesToCsv(
     `API Cost (${currency})`,
     'Started At',
     'Last Active At',
+    'Deleted At',
   ];
 
   const lines = [headers.map(escapeCsvCell).join(',')];
@@ -943,6 +1236,7 @@ export function workspacesToCsv(
           convertMoney(chat.costUSD, currency, eurRate).toFixed(4),
           chat.startedAt,
           chat.lastActiveAt,
+          '',
         ]
           .map(escapeCsvCell)
           .join(',')
@@ -973,7 +1267,8 @@ export function workspacesToCsv(
         convertMoney(chat.cacheSavingsUSD, currency, eurRate).toFixed(4),
         convertMoney(chat.costUSD, currency, eurRate).toFixed(4),
         chat.startedAt,
-        chat.deletedAt || chat.lastActiveAt,
+        chat.lastActiveAt,
+        chat.deletedAt || chat.lastActiveAt || '',
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -989,6 +1284,7 @@ export function workspacesToJson(
   filters: {
     toolFilter?: ToolFilter;
     timeRange?: TimeRange;
+    monthKey?: string;
     modelFilter?: string;
     searchQuery?: string;
     sortBy?: WorkspaceSortField;
@@ -1044,7 +1340,10 @@ export function workspacesToJson(
     eurRate,
     filters: {
       tool: filters.toolFilter || 'all',
-      range: filters.timeRange || 'all',
+      range:
+        filters.timeRange === 'month'
+          ? filters.monthKey || getCurrentMonthKey()
+          : filters.timeRange || 'all',
       model: filters.modelFilter || 'all',
       query: filters.searchQuery || '',
       sortBy: filters.sortBy || 'lastActiveAt',
@@ -1214,7 +1513,7 @@ export function computeDailyHeatmap(sessions: SessionStats[], weeks = 13, now = 
     if (s.untrackedHistory) continue;
     for (const t of s.turnHistory) {
       if (!t.timestamp) continue;
-      const dayKey = t.timestamp.slice(0, 10);
+      const dayKey = toLocalDayKey(t.timestamp);
       const prev = dailyMap.get(dayKey) || { costUSD: 0, tokens: 0, turns: 0 };
       prev.costUSD += t.costUSD;
       prev.tokens += t.totalTokens;

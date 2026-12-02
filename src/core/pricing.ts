@@ -176,24 +176,60 @@ export function loadPricing(forceReload = false): PricingConfig {
       const ledger = ensureHistoryInitialized(
         JSON.parse(fs.readFileSync(ledgerPath, 'utf-8')) as PricingConfig
       );
-      // Ensure any newly added models in bundled config exist in ledger and all historical snapshots
+      // Ensure any newly added models or newly annotated promo/longContext tiers in bundled config exist in ledger and all historical snapshots
+      const applyBundledPromoMigration = (target: ModelRate, source: ModelRate): boolean => {
+        if (
+          source.isPromo &&
+          source.promoEnd &&
+          typeof source.standardInput === 'number' &&
+          !target.isPromo &&
+          !target.promoEnd &&
+          target.standardInput === undefined &&
+          Math.abs(target.input - source.input) < 1e-6
+        ) {
+          target.isPromo = true;
+          if (source.promoStart) target.promoStart = source.promoStart;
+          target.promoEnd = source.promoEnd;
+          if (source.promoNote) target.promoNote = source.promoNote;
+          target.standardInput = source.standardInput;
+          if (typeof source.standardOutput === 'number') target.standardOutput = source.standardOutput;
+          if (typeof source.standardCacheRead === 'number') target.standardCacheRead = source.standardCacheRead;
+          if (typeof source.standardCacheWrite === 'number') target.standardCacheWrite = source.standardCacheWrite;
+          if (source.standardLongContext) {
+            target.standardLongContext = structuredClone(source.standardLongContext);
+          }
+          return true;
+        }
+        return false;
+      };
+
       let migrated = false;
       for (const [k, v] of Object.entries(bundled.models)) {
         if (!ledger.models[k]) {
           ledger.models[k] = structuredClone(v);
           migrated = true;
-        } else if (v.longContext && !ledger.models[k].longContext) {
-          ledger.models[k].longContext = structuredClone(v.longContext);
-          migrated = true;
+        } else {
+          if (v.longContext && !ledger.models[k].longContext) {
+            ledger.models[k].longContext = structuredClone(v.longContext);
+            migrated = true;
+          }
+          if (applyBundledPromoMigration(ledger.models[k], v)) {
+            migrated = true;
+          }
         }
         if (ledger.history) {
           for (const snap of ledger.history) {
             if (!snap.models[k]) {
               snap.models[k] = structuredClone(v);
               migrated = true;
-            } else if (v.longContext && !snap.models[k].longContext) {
-              snap.models[k].longContext = structuredClone(v.longContext);
-              migrated = true;
+            } else {
+              if (v.longContext && !snap.models[k].longContext) {
+                snap.models[k].longContext = structuredClone(v.longContext);
+                migrated = true;
+              }
+              if (applyBundledPromoMigration(snap.models[k], v)) {
+                migrated = true;
+              }
             }
           }
         }
@@ -302,6 +338,8 @@ function pickCleanModelRate(raw: unknown): ModelRate | null {
   if (typeof r.standardCacheWrite === 'number' && Number.isFinite(r.standardCacheWrite) && r.standardCacheWrite >= 0) {
     clean.standardCacheWrite = r.standardCacheWrite;
   }
+  const standardLongContext = sanitizeLongContextTier(r.standardLongContext);
+  if (standardLongContext) clean.standardLongContext = standardLongContext;
   return clean;
 }
 
@@ -482,7 +520,8 @@ function ratesDiffer(a: Record<string, ModelRate>, b: Record<string, ModelRate>)
       Math.abs(ma.cacheWrite - mb.cacheWrite) > 1e-6 ||
       Boolean(ma.isPromo) !== Boolean(mb.isPromo) ||
       (ma.promoEnd || '') !== (mb.promoEnd || '') ||
-      longContextTiersDiffer(ma.longContext, mb.longContext)
+      longContextTiersDiffer(ma.longContext, mb.longContext) ||
+      longContextTiersDiffer(ma.standardLongContext, mb.standardLongContext)
     ) {
       return true;
     }
@@ -559,6 +598,7 @@ function stripPromoMetadata(rate: ModelRate): ModelRate {
     standardOutput: _so,
     standardCacheRead: _scr,
     standardCacheWrite: _scw,
+    standardLongContext: _slc,
     ...clean
   } = rate;
   return { ...clean, isPromo: false };
@@ -755,7 +795,8 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
   let litellmApplied = false;
   let nextRepoEtag = current.repoPricingEtag;
   let nextLitellmEtag = current.litellmEtag;
-  let anyNetworkSuccess = false;
+  let repoCallSucceeded = false;
+  let litellmCallSucceeded = false;
   let repoNotModified = false;
   let litellmNotModified = false;
 
@@ -768,10 +809,10 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
       }
       const res = await fetch(REPO_PRICING_URL, { headers, signal: AbortSignal.timeout(3000) });
       if (res.status === 304) {
-        anyNetworkSuccess = true;
+        repoCallSucceeded = true;
         repoNotModified = true;
       } else if (res.ok) {
-        anyNetworkSuccess = true;
+        repoCallSucceeded = true;
         const etag = res.headers.get('etag');
         if (etag) nextRepoEtag = etag;
         const remoteConfig = await readResponseJsonBounded<Partial<PricingConfig>>(res, MAX_REPO_PRICING_BYTES);
@@ -809,12 +850,12 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
       if (!force && current.litellmEtag) {
         headers['If-None-Match'] = current.litellmEtag;
       }
-      const res = await fetch(LITELLM_PRICING_URL, { headers, signal: AbortSignal.timeout(3500) });
+      const res = await fetch(LITELLM_PRICING_URL, { headers, signal: AbortSignal.timeout(8000) });
       if (res.status === 304) {
-        anyNetworkSuccess = true;
+        litellmCallSucceeded = true;
         litellmNotModified = true;
       } else if (res.ok) {
-        anyNetworkSuccess = true;
+        litellmCallSucceeded = true;
         const etag = res.headers.get('etag');
         if (etag) nextLitellmEtag = etag;
         const litellm = await readResponseJsonBounded<Record<string, any>>(res, MAX_LITELLM_PRICING_BYTES);
@@ -1174,6 +1215,20 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
 
       const nowIso = new Date().toISOString();
       if (ratesDiffer(latestSnapshot.models, candidateModels)) {
+        const nowMs = Date.parse(nowIso);
+        let minPromoExpiryIso: string | null = null;
+        for (const [k, prevRate] of Object.entries(latestSnapshot.models)) {
+          if (prevRate.isPromo && prevRate.promoEnd && !candidateModels[k]?.isPromo) {
+            const endMs = Date.parse(prevRate.promoEnd);
+            if (!Number.isNaN(endMs) && endMs <= nowMs) {
+              const postExpiryIso = new Date(endMs + 1).toISOString();
+              if (!minPromoExpiryIso || postExpiryIso > minPromoExpiryIso) {
+                minPromoExpiryIso = postExpiryIso;
+              }
+            }
+          }
+        }
+
         const remoteIso = remoteUpdatedAt ? `${remoteUpdatedAt}T00:00:00.000Z` : null;
         let effectiveFrom = nowIso;
         if (repoApplied && !litellmApplied && remoteIso && remoteIso > latestSnapshot.effectiveFrom) {
@@ -1188,6 +1243,9 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
             effectiveFrom = commitIso;
           }
         }
+        if (minPromoExpiryIso && effectiveFrom < minPromoExpiryIso) {
+          effectiveFrom = minPromoExpiryIso;
+        }
         current.history = current.history || [];
         current.history.push({
           effectiveFrom,
@@ -1197,7 +1255,9 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
         current.history.sort((a, b) => (a.effectiveFrom > b.effectiveFrom ? 1 : -1));
         current.models = structuredClone(candidateModels);
         current.updatedAt = remoteUpdatedAt && repoApplied && !litellmApplied ? remoteUpdatedAt : effectiveFrom.slice(0, 10);
-        current.lastSyncCheckedAt = nowIso;
+        if (litellmCallSucceeded) {
+          current.lastSyncCheckedAt = nowIso;
+        }
         if (nextLitellmEtag) current.litellmEtag = nextLitellmEtag;
         if (nextRepoEtag) current.repoPricingEtag = nextRepoEtag;
         cachedPricing = current;
@@ -1205,8 +1265,10 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
         return { updated: true, effectiveFrom };
       }
 
-      if (anyNetworkSuccess) {
-        current.lastSyncCheckedAt = nowIso;
+      if (repoCallSucceeded || litellmCallSucceeded) {
+        if (litellmCallSucceeded) {
+          current.lastSyncCheckedAt = nowIso;
+        }
         if (nextLitellmEtag) current.litellmEtag = nextLitellmEtag;
         if (nextRepoEtag) current.repoPricingEtag = nextRepoEtag;
         cachedPricing = current;
@@ -1521,8 +1583,9 @@ export function getHistoricalRate(
     }
   }
 
-  // Verify promo dates: discount applies ONLY during the promotional window
-  if (baseRate.isPromo && !isPromoActive(baseRate, turnTimestamp)) {
+  // Verify promo dates: discount applies ONLY during the promotional window (never fall back to Date.now() if missing)
+  const promoApplies = Boolean(turnTimestamp) && isPromoActive(baseRate, turnTimestamp);
+  if (baseRate.isPromo && !promoApplies) {
     // Revert to non-discounted standard rate for tokens consumed outside the promo period
     return {
       ...baseRate,
@@ -1535,6 +1598,7 @@ export function getHistoricalRate(
           ? baseRate.standardInput * (baseRate.provider === 'anthropic' ? 0.1 : 0.05)
           : baseRate.cacheRead),
       cacheWrite: baseRate.standardCacheWrite ?? baseRate.standardInput ?? baseRate.cacheWrite,
+      ...(baseRate.standardLongContext ? { longContext: baseRate.standardLongContext } : {}),
     };
   }
 

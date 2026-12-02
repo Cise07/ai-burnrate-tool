@@ -162,15 +162,34 @@ function buildDnsPacket(params: {
   return Buffer.concat([header, ...questions, ...answers, ...additionals]);
 }
 
+function isLocalLanIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((b) => !Number.isInteger(b) || b < 0 || b > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  return (
+    a === 10 ||
+    a === 127 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254)
+  );
+}
+
 function getAllIpv4Interfaces(primaryIp: string): string[] {
   const ips = new Set<string>([primaryIp]);
   const interfaces = os.networkInterfaces();
-  for (const addrs of Object.values(interfaces)) {
+  for (const [name, addrs] of Object.entries(interfaces)) {
     if (!addrs) continue;
+    if (/vethernet|wsl|docker|vmware|virtualbox|vbox|hyper-v|tun|tap/i.test(name)) {
+      continue;
+    }
     for (const info of addrs) {
       const family = String(info.family);
       if (info.internal || (family !== 'IPv4' && family !== '4')) continue;
       if (info.address.startsWith('169.254.')) continue;
+      if (!isLocalLanIpv4(info.address)) continue;
       ips.add(info.address);
     }
   }
@@ -291,6 +310,7 @@ export async function startMdnsResponder(
 
   socket.on('message', (msg, rinfo) => {
     if (closed) return;
+    if (!isLocalLanIpv4(rinfo.address)) return;
     const parsed = parseQuestions(msg);
     if (!parsed) return;
 

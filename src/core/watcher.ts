@@ -32,7 +32,7 @@ function computeSnapshotFingerprint(snapshot: BurnrateSnapshot): string {
   const activePart = snapshot.sessions
     .map(
       (s) =>
-        `${s.source}:${s.sessionId}:${s.turns}:${s.totalTokens}:${Number(s.costUSD || 0).toFixed(4)}:${s.primaryModel}:${s.sessionTitle}`
+        `${s.source}:${s.sessionId}:${s.turns}:${s.totalTokens}:${Number(s.costUSD || 0).toFixed(4)}:${s.primaryModel}:${s.sessionTitle}:${s.workspace}:${s.forkedFromId || ''}`
     )
     .join('|');
   const deletedPart = (snapshot.deletedSessions || [])
@@ -71,15 +71,52 @@ function isRelevantWatchEvent(filePath: string, eventType: string): boolean {
   if (
     norm.endsWith('/conversation_summaries.db') ||
     norm.endsWith('/conversation_summaries.db-wal') ||
-    norm.endsWith('/quota-state.json')
+    norm.endsWith('/quota-state.json') ||
+    (norm.includes('/.codex/') && (norm.endsWith('.sqlite') || norm.endsWith('.sqlite-wal')))
   ) {
     return true;
   }
   return false;
 }
 
+const IGNORED_SEGMENT_RE =
+  /(?:^|\/)(?:node_modules|\.git|\.user_uploaded|cache|paste-cache|downloads|chunks|steps|tasks|builtin|mcp|plugin_data|sidecar_data|scratch|crashes|daemon|annotations|bin|lib|presence|plugins|file-history|debug|todos|shell-snapshots|ide|statsig|session-env|backups|skills|config|implicit|browser_recordings|code_tracker|knowledge)(?:\/|$)/i;
+
+const RELEVANT_EXTENSIONS = new Set(['.jsonl', '.db', '.db-wal', '.pb', '.json', '.sqlite', '.sqlite-wal']);
+
+function isIgnoredWatchPath(testPath: string, watchTargets: string[], stats?: fs.Stats): boolean {
+  const norm = testPath.replace(/\\/g, '/');
+  const lower = norm.toLowerCase();
+  for (const root of watchTargets) {
+    const normRoot = root.replace(/\\/g, '/').replace(/\/+$/, '');
+    const lowerRoot = normRoot.toLowerCase();
+    if (lower === lowerRoot) return false;
+    if (lower.startsWith(`${lowerRoot}/`)) {
+      const rel = lower.slice(lowerRoot.length + 1);
+      if (IGNORED_SEGMENT_RE.test(rel)) return true;
+      if (rel.endsWith('/transcript_full.jsonl') || rel === 'transcript_full.jsonl') return true;
+      const base = path.posix.basename(rel);
+      if (base.endsWith('.db-wal') || base.endsWith('.sqlite-wal')) return false;
+      const ext = path.posix.extname(base);
+      if (ext && !RELEVANT_EXTENSIONS.has(ext) && !base.startsWith('.')) {
+        if (stats) {
+          return !stats.isDirectory();
+        }
+        try {
+          if (!fs.statSync(testPath).isDirectory()) return true;
+        } catch {
+          // If file vanished mid-event, let chokidar process unlink normally
+        }
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
 export function startLogWatcher(
-  onUpdate: (snapshot: BurnrateSnapshot, changedPath: string) => void
+  onUpdate: (snapshot: BurnrateSnapshot, changedPath: string) => void,
+  initialSnapshot?: BurnrateSnapshot
 ): LogWatcherHandle {
   const { geminiDir, claudeDir, codexDir } = getWatchRoots();
   const quotaStateDir = path.dirname(getQuotaStatePath());
@@ -88,13 +125,23 @@ export function startLogWatcher(
   } catch {
     // ignore if readonly or invalid env path
   }
-  const watchTargets = [geminiDir, claudeDir, codexDir, quotaStateDir].filter((dir) => fs.existsSync(dir));
+  const claudeProjectsDir = path.join(claudeDir, 'projects');
+  const claudeHistoryFile = path.join(claudeDir, 'history.jsonl');
+  const claudeTargets = fs.existsSync(claudeProjectsDir)
+    ? [claudeProjectsDir, ...(fs.existsSync(claudeHistoryFile) ? [claudeHistoryFile] : [])]
+    : [claudeDir];
+  const watchTargets = [
+    geminiDir,
+    ...claudeTargets,
+    codexDir,
+    quotaStateDir,
+  ].filter((dir) => fs.existsSync(dir));
 
   let debounceTimer: NodeJS.Timeout | null = null;
   let lastChangedPath = '';
   let lastFingerprint = '';
   try {
-    lastFingerprint = computeSnapshotFingerprint(scanAllLogs(false));
+    lastFingerprint = computeSnapshotFingerprint(initialSnapshot || scanAllLogs(false));
   } catch {
     lastFingerprint = '';
   }
@@ -146,20 +193,8 @@ export function startLogWatcher(
     ignoreInitial: true,
     persistent: true,
     ignorePermissionErrors: true,
-    ignored: (testPath: string) => {
-      const norm = testPath.replace(/\\/g, '/').toLowerCase();
-      if (
-        norm.includes('/node_modules/') ||
-        norm.includes('/.git/') ||
-        norm.includes('/cache/') ||
-        norm.includes('/paste-cache/') ||
-        norm.includes('/downloads/') ||
-        norm.includes('/chunks/')
-      ) {
-        return true;
-      }
-      return false;
-    },
+    ignored: (testPath: string, stats?: fs.Stats) =>
+      isIgnoredWatchPath(testPath, watchTargets, stats),
     awaitWriteFinish: {
       stabilityThreshold: 100,
       pollInterval: 50,
@@ -174,7 +209,7 @@ export function startLogWatcher(
   // Lightweight periodic safety net for Windows fs.watch missed directory/DB deletion events
   const reconcileInterval = setInterval(() => {
     runScanAndNotify('sync', true);
-  }, 5000);
+  }, 15000);
   reconcileInterval.unref?.();
 
   return {
