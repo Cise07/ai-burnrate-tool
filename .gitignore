@@ -5,10 +5,15 @@ dist/
 coverage/
 *.tsbuildinfo
 
-# Environment & secrets
+# Environment, secrets & local backups
 .env
 .env.*
 !.env.example
+burnrate-backup-*.json
+.burnrate/
+.gemini/
+.claude/
+.codex/
 
 # Logs & temporary files
 *.log
@@ -18,6 +23,8 @@ yarn-error.log*
 pnpm-debug.log*
 *.tmp
 *.tgz
+*.bak
+*.orig
 
 # Local promo media & raw logo exports
 *.mp4
@@ -28,6 +35,7 @@ assets/logo.*
 Thumbs.db
 Desktop.ini
 .idea/
+.vscode/
 *.swp
 *.swo
 *~
