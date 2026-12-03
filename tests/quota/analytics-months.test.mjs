@@ -459,7 +459,8 @@ test('Antigravity streaming chunk reader & incremental tail resume match cold pa
   const parserMod = await import('../../dist/core/parser.js');
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'burnrate-stream-inc-'));
-  const agyCliDir = path.join(tmpRoot, 'gemini', 'antigravity-cli');
+  // Place fixture under a /tmp/ segment to catch Linux os.tmpdir() regressions even on Windows
+  const agyCliDir = path.join(tmpRoot, 'tmp', 'gemini', 'antigravity-cli');
   const convId = '12345678-aaaa-bbbb-cccc-123456789abc';
   const logsDir = path.join(agyCliDir, 'brain', convId, '.system_generated', 'logs');
   const transcriptPath = path.join(logsDir, 'transcript.jsonl');

@@ -819,7 +819,13 @@ function shouldSkipJsonlFile(filePath: string, source: ToolSource): boolean {
       if (fs.existsSync(siblingCompact)) return true;
     }
     if (normalized.includes('/.system_generated/logs/chunks/')) return true;
-    if (normalized.includes('/tmp/')) return true;
+    const normGeminiRoot = getWatchRoots().geminiDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (normalized.startsWith(`${normGeminiRoot}/`)) {
+      const relFromGemini = normalized.slice(normGeminiRoot.length + 1);
+      if (/(?:^|\/)tmp\//.test(relFromGemini)) return true;
+    } else if (/\/(?:\.gemini|antigravity(?:-cli)?)\/tmp\//.test(normalized)) {
+      return true;
+    }
   }
 
   if (source === 'claude') {
