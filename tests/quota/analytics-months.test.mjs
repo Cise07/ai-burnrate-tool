@@ -607,6 +607,44 @@ test('Antigravity streaming chunk reader & incremental tail resume match cold pa
     assert.ok(recovered);
     assert.equal(recovered.turns, 1);
     assert.equal(recovered.turnHistory[0].normalizedModel, 'gemini-4-neon');
+
+    // Verify Temp file reads never hijack workspace, and authoritative DB workspace takes precedence
+    const wsTranscript = path.join(logsDir, 'ws-check.jsonl');
+    fs.writeFileSync(
+      wsTranscript,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: '2026-12-03T10:00:00Z',
+          content: '<USER_REQUEST>Build KinoCut</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-03T10:00:05Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 500,
+          output_tokens: 100,
+          tool_calls: [{ name: 'read_file', args: { Path: 'C:\\Users\\Utente\\AppData\\Local\\Temp\\mwg-guide.md' } }],
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-03T10:00:10Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 600,
+          output_tokens: 120,
+          tool_calls: [{ name: 'write_file', args: { Path: 'C:\\Users\\Utente\\Desktop\\Progetti\\KinoCut\\package.json' } }],
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const wsFromTools = parserMod.parseSingleFile(wsTranscript, 'antigravity', undefined, new Map(), new Map());
+    assert.ok(wsFromTools);
+    assert.equal(wsFromTools.workspaceName, 'Progetti/KinoCut');
+
+    const dbWsMap = new Map([[convId, 'C:\\Users\\Utente\\Desktop\\Progetti\\AuthoritativeWs']]);
+    const wsFromDb = parserMod.parseSingleFile(wsTranscript, 'antigravity', undefined, new Map(), dbWsMap);
+    assert.ok(wsFromDb);
+    assert.equal(wsFromDb.workspaceName, 'Progetti/AuthoritativeWs');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

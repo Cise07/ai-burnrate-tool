@@ -912,12 +912,21 @@ function cleanStringArg(val: unknown): string | null {
   return val.replace(/^"+|"+$/g, '').replace(/\\\\/g, '\\').trim() || null;
 }
 
+const IGNORED_WORKSPACE_PATH_RE =
+  /(?:^|\/)(?:\.gemini|\.claude|\.codex|\.agents|\.burnrate|appdata\/local\/temp|var\/folders|private\/var\/folders|tmp|temp)(?:\/|$)/i;
+
 function extractWorkspaceFromPathCandidate(rawPath: string | null): string | null {
   if (!rawPath) return null;
   const cleaned = cleanStringArg(rawPath);
   if (!cleaned) return null;
   const normalized = cleaned.replace(/\\/g, '/');
-  if (normalized.includes('/.gemini/') || normalized.includes('/.claude/')) return null;
+  const lower = normalized.toLowerCase();
+  if (IGNORED_WORKSPACE_PATH_RE.test(lower)) return null;
+
+  const normTmpDir = os.tmpdir().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (normTmpDir && (lower === normTmpDir || lower.startsWith(`${normTmpDir}/`))) {
+    return null;
+  }
 
   const base = path.basename(normalized);
   if (base.includes('.') && !base.startsWith('.')) {
@@ -1355,7 +1364,7 @@ function parseAntigravityFile(
   }
 
   const sessionTitle = antigravityTitles?.get(sessionId) || firstUserTitle || sessionId;
-  const resolvedWorkspace = workspace || antigravityWorkspaces?.get(sessionId) || 'Global / CLI';
+  const resolvedWorkspace = antigravityWorkspaces?.get(sessionId) || workspace || 'Global / CLI';
 
   const session = summarizeSession({
     sessionId,
@@ -2108,7 +2117,7 @@ export function parseSingleFile(
       const dbTitle = resolvedTitles.get(cached.session.sessionId);
       if (dbTitle) cached.session.sessionTitle = dbTitle;
     }
-    if (cached.session && source === 'antigravity' && resolvedWorkspaces && cached.session.workspace === 'Global / CLI') {
+    if (cached.session && source === 'antigravity' && resolvedWorkspaces) {
       const dbWs = resolvedWorkspaces.get(cached.session.sessionId);
       if (dbWs) {
         const rel = toRelativeHomePath(dbWs);
