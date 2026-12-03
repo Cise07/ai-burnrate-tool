@@ -479,7 +479,7 @@ async function main() {
     }
     console.log(`\n  ${pc.cyan('●')} Updating ${pc.bold(targetSpec)} from npm...`);
     try {
-      runGlobalNpmCommand(['install', '-g', targetSpec], {
+      runGlobalNpmCommand(['install', '-g', '--foreground-scripts', targetSpec], {
         BURNRATE_POSTINSTALL_FORCE: '1',
       });
       console.log(`  ${pc.green('✓')} ${pc.bold(targetSpec)} updated successfully!\n`);

@@ -140,8 +140,9 @@ function buildBanner() {
 }
 
 function writeBanner(banner) {
+  const underNpm = Boolean(process.env.npm_lifecycle_event);
   const foreground = process.env.npm_config_foreground_scripts === 'true';
-  if (!foreground && process.env.BURNRATE_POSTINSTALL_FORCE !== '1') {
+  if (underNpm && !foreground) {
     const ttyPath = process.platform === 'win32' ? '\\\\.\\CONOUT$' : '/dev/tty';
     let fd = null;
     try {
