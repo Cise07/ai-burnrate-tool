@@ -121,14 +121,13 @@ When running `burn` on your home Wi-Fi:
 
 ```text
 ai-burnrate-tool/
-├── config/pricing.json      # Baseline model tariffs & subscription presets
-├── public/                  # SVG/PNG PWA & iOS Web App icons + manifest
+├── config/                  # Baseline model tariffs (pricing.json) & CLI TS config
 ├── scripts/postinstall.mjs  # Post-install banner & PATH check
 ├── src/
 │   ├── cli/                 # `burn` CLI entrypoint & ANSI terminal reporter
 │   ├── core/                # Streaming parser, analytics, pricing, ledger, watcher, mDNS, hooks & quota engine
 │   ├── server/              # Hardened LAN HTTP/SSE server (gzip, auth, CSRF, CSP)
-│   └── web/                 # Liquid Glass React + Tailwind dashboard
+│   └── web/                 # Liquid Glass React + Tailwind dashboard, PWA icons & Vite config
 ├── tests/                   # Automated quota, analytics, pricing & security test suites (`npm test`)
 └── website/                 # Interactive showcase deployed to GitHub Pages
 ```

@@ -1,11 +1,19 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import path from 'path';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const webDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
+  root: webDir,
+  publicDir: path.resolve(webDir, 'public'),
   plugins: [react()],
+  css: {
+    postcss: webDir,
+  },
   build: {
-    outDir: path.resolve(__dirname, 'dist/public'),
+    outDir: path.resolve(webDir, '../../dist/public'),
     emptyOutDir: true,
     rollupOptions: {
       output: {

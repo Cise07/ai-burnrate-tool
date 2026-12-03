@@ -1,8 +1,13 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const webDir = path.dirname(fileURLToPath(import.meta.url)).replace(/\\/g, '/');
+
 /** @type {import('tailwindcss').Config} */
 export default {
   content: [
-    "./index.html",
-    "./src/web/**/*.{js,ts,jsx,tsx}",
+    `${webDir}/index.html`,
+    `${webDir}/**/*.{js,ts,jsx,tsx}`,
   ],
   theme: {
     extend: {

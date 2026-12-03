@@ -8,7 +8,7 @@
   },
   "files": [
     "dist",
-    "config",
+    "config/pricing.json",
     "scripts",
     "README.md",
     "SECURITY.md"
@@ -18,10 +18,10 @@
     "url": "git+https://github.com/Cise07/ai-burnrate-tool.git"
   },
   "scripts": {
-    "dev:web": "vite",
+    "dev:web": "vite --config src/web/vite.config.ts",
     "clean:cli": "node -e \"const fs=require('node:fs');for(const d of ['dist/cli','dist/core','dist/server'])fs.rmSync(d,{recursive:true,force:true})\"",
-    "build:web": "vite build",
-    "build:cli": "npm run clean:cli && tsc -p tsconfig.cli.json",
+    "build:web": "vite build --config src/web/vite.config.ts",
+    "build:cli": "npm run clean:cli && tsc -p config/tsconfig.cli.json",
     "build": "npm run build:web && npm run build:cli",
     "test": "npm run build:cli && node --test tests/quota/*.test.mjs tests/security/*.test.mjs",
     "postinstall": "node scripts/postinstall.mjs",
