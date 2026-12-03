@@ -93,6 +93,9 @@ function buildBanner() {
   const isWin = process.platform === 'win32';
   const exePath = sanitizeDisplayPath(path.join(binDir, isWin ? 'burn.cmd' : 'burn'));
   const inPath = isDirInPath(binDir);
+  const okMark = isWin ? '+' : '✓';
+  const sep = isWin ? '|' : '•';
+  const rule = (isWin ? '-' : '─').repeat(60);
 
   const lines = [
     '',
@@ -101,15 +104,15 @@ function buildBanner() {
     `  ${red('( (  (')}    ${bold(cyan('/ _ \\ | |  | _ \\ |_| |   / .` |   / / _ \\| | | _|'))}`,
     `   ${yellow('\\____)')}  ${bold(cyan('/_/ \\_\\___| |___/\\___/|_|_\\_|\\_|_|_\\/_/ \\_\\_| |___|'))}`,
     '',
-    `  ${green('✓')} Installed ${bold('ai-burnrate-tool')} ${bold(cyan(`v${version}`))} successfully!`,
-    `  ${dim('─'.repeat(60))}`,
-    `  ${bold('Run:')}        ${cyan('burn')} ${dim('(live dashboard)')}  •  ${cyan('burn --cli')} ${dim('(terminal report)')}`,
+    `  ${green(okMark)} Installed ${bold('ai-burnrate-tool')} ${bold(cyan(`v${version}`))} successfully!`,
+    `  ${dim(rule)}`,
+    `  ${bold('Run:')}        ${cyan('burn')} ${dim('(live dashboard)')}  ${sep}  ${cyan('burn --cli')} ${dim('(terminal report)')}`,
     `  ${bold('Executable:')} ${dim(exePath)}`,
   ];
 
   if (inPath) {
     lines.push(
-      `  ${bold('PATH:')}       ${green('✓')} ${dim(binDir)} ${dim('(already in PATH)')}`,
+      `  ${bold('PATH:')}       ${green(okMark)} ${dim(binDir)} ${dim('(already in PATH)')}`,
       `  ${dim(`            Reminder: if 'burn' is not found, ensure ${binDir} is in your PATH and restart your terminal.`)}`
     );
   } else {
@@ -132,7 +135,7 @@ function buildBanner() {
     }
   }
 
-  lines.push(`  ${dim('─'.repeat(60))}`, '');
+  lines.push(`  ${dim(rule)}`, '');
   return lines.join('\n');
 }
 
