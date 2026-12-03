@@ -919,7 +919,8 @@ function extractWorkspaceFromPathCandidate(rawPath: string | null): string | nul
   if (!rawPath) return null;
   const cleaned = cleanStringArg(rawPath);
   if (!cleaned) return null;
-  const normalized = cleaned.replace(/\\/g, '/');
+  const normalized = cleaned.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized || normalized === '.') return null;
   const lower = normalized.toLowerCase();
   if (IGNORED_WORKSPACE_PATH_RE.test(lower)) return null;
 
@@ -928,11 +929,13 @@ function extractWorkspaceFromPathCandidate(rawPath: string | null): string | nul
     return null;
   }
 
-  const base = path.basename(normalized);
+  const base = path.posix.basename(normalized);
   if (base.includes('.') && !base.startsWith('.')) {
-    return path.dirname(cleaned);
+    const parent = path.posix.dirname(normalized);
+    if (!parent || parent === '.' || parent === '/') return null;
+    return parent;
   }
-  return cleaned;
+  return normalized;
 }
 
 function formatWorkspaceName(workspacePath: string): string {
