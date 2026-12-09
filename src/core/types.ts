@@ -16,6 +16,17 @@ export interface DashboardLayoutSettings {
   hidden: DashboardSectionId[];
 }
 
+export type ContextSectionId =
+  | 'contextKpis'
+  | 'workspacesList'
+  | 'workspaceChart'
+  | 'workspaceChats';
+
+export interface ContextLayoutSettings {
+  order: ContextSectionId[];
+  hidden: ContextSectionId[];
+}
+
 export interface ToolTrackingStartSettings {
   antigravity: string | null;
   claude: string | null;
@@ -31,6 +42,7 @@ export interface UserSettings {
   includeDeletedInTotals: boolean;
   experimentalQuota?: boolean;
   layout: DashboardLayoutSettings;
+  contextLayout?: ContextLayoutSettings;
   trackingStartAt: ToolTrackingStartSettings;
 }
 

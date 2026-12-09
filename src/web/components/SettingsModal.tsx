@@ -29,8 +29,11 @@ import {
   type Currency,
   type SubscriptionPlanPreset,
 } from '../../core/analytics';
+import { DEFAULT_CONTEXT_SECTION_ORDER } from '../../core/context';
 import type {
   BurnrateSnapshot,
+  ContextLayoutSettings,
+  ContextSectionId,
   DashboardSectionId,
   HooksStatus,
   ToolSource,
@@ -42,6 +45,7 @@ interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   settings: UserSettings;
+  activePage?: 'overview' | 'context';
   hooksStatus?: HooksStatus;
   currency: Currency;
   onSave: (next: UserSettings) => Promise<void>;
@@ -79,6 +83,25 @@ const SECTION_META: Record<DashboardSectionId, { title: string; subtitle: string
   },
 };
 
+const CONTEXT_SECTION_META: Record<ContextSectionId, { title: string; subtitle: string }> = {
+  contextKpis: {
+    title: 'Context KPI Summary',
+    subtitle: 'Total occupied context, heaviest chat, compactions & workspaces',
+  },
+  workspacesList: {
+    title: 'Workspaces Selector Sidebar',
+    subtitle: 'Filterable workspace list (moves left/right or collapses to compact bar)',
+  },
+  workspaceChart: {
+    title: 'Context & Compactions Chart',
+    subtitle: 'Turn-by-turn context trajectory curve & compaction timestamps log',
+  },
+  workspaceChats: {
+    title: 'Chats in Selected Workspace',
+    subtitle: 'Ordered chat context bars, cached/fresh split, peak & subagents',
+  },
+};
+
 const PLAN_PRESETS: Array<{
   key: keyof UserSettings['subscriptions'];
   label: string;
@@ -111,10 +134,39 @@ const EMPTY_TRACKING_START: ToolTrackingStartSettings = {
   codex: null,
 };
 
+function normalizeContextLayout(raw?: ContextLayoutSettings): ContextLayoutSettings {
+  const valid = new Set<string>(DEFAULT_CONTEXT_SECTION_ORDER);
+  const order: ContextSectionId[] = [];
+  const seen = new Set<ContextSectionId>();
+  if (raw && Array.isArray(raw.order)) {
+    for (const id of raw.order) {
+      if (valid.has(id) && !seen.has(id)) {
+        seen.add(id);
+        order.push(id);
+      }
+    }
+  }
+  for (const id of DEFAULT_CONTEXT_SECTION_ORDER) {
+    if (!seen.has(id)) order.push(id);
+  }
+  const hidden: ContextSectionId[] = [];
+  const seenHidden = new Set<ContextSectionId>();
+  if (raw && Array.isArray(raw.hidden)) {
+    for (const id of raw.hidden) {
+      if (valid.has(id) && !seenHidden.has(id)) {
+        seenHidden.add(id);
+        hidden.push(id);
+      }
+    }
+  }
+  return { order, hidden };
+}
+
 function normalizeDraftSettings(raw: UserSettings): UserSettings {
   return {
     ...raw,
     experimentalQuota: raw.experimentalQuota ?? true,
+    contextLayout: normalizeContextLayout(raw.contextLayout),
     subscriptions: {
       antigravity: canonicalizeToolSubscriptionUsd('antigravity', raw.subscriptions.antigravity),
       claude: canonicalizeToolSubscriptionUsd('claude', raw.subscriptions.claude),
@@ -187,6 +239,7 @@ export function SettingsModal({
   isOpen,
   onClose,
   settings,
+  activePage = 'overview',
   hooksStatus,
   currency,
   onSave,
@@ -195,8 +248,9 @@ export function SettingsModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [draft, setDraft] = useState<UserSettings>(() => normalizeDraftSettings(settings));
   const [saving, setSaving] = useState(false);
-  const [draggedId, setDraggedId] = useState<DashboardSectionId | null>(null);
-  const [dragOverId, setDragOverId] = useState<DashboardSectionId | null>(null);
+  const [layoutTab, setLayoutTab] = useState<'overview' | 'context'>(activePage);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [backupImportMode, setBackupImportMode] = useState<'merge' | 'replace'>('merge');
   const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
   const [backupStatus, setBackupStatus] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
@@ -208,6 +262,7 @@ export function SettingsModal({
 
     if (isOpen) {
       setDraft(normalizeDraftSettings(settings));
+      setLayoutTab(activePage);
       setBackupStatus(null);
       setBackupBusy(null);
       if (!dialog.open) {
@@ -218,7 +273,7 @@ export function SettingsModal({
       setDraggedId(null);
       setDragOverId(null);
     }
-  }, [isOpen, settings]);
+  }, [isOpen, settings, activePage]);
 
   /* Sync native close (Esc, back gesture, closedby="any") back to React state + Safari fallback */
   useEffect(() => {
@@ -294,73 +349,79 @@ export function SettingsModal({
     draft.trackingStartAt.antigravity || draft.trackingStartAt.claude || draft.trackingStartAt.codex
   );
 
-  const toggleSection = (id: DashboardSectionId) => {
+  const currentContextLayout = normalizeContextLayout(draft.contextLayout);
+
+  const updateActiveLayout = (
+    updater: (cur: { order: string[]; hidden: string[] }) => { order: string[]; hidden: string[] }
+  ) => {
     setDraft((prev) => {
-      const hiddenSet = new Set(prev.layout.hidden);
-      if (hiddenSet.has(id)) {
-        hiddenSet.delete(id);
-      } else {
-        hiddenSet.add(id);
+      if (layoutTab === 'overview') {
+        const next = updater(prev.layout);
+        return {
+          ...prev,
+          layout: {
+            order: next.order as DashboardSectionId[],
+            hidden: next.hidden as DashboardSectionId[],
+          },
+        };
       }
+      const next = updater(normalizeContextLayout(prev.contextLayout));
       return {
         ...prev,
-        layout: {
-          ...prev.layout,
-          hidden: Array.from(hiddenSet),
+        contextLayout: {
+          order: next.order as ContextSectionId[],
+          hidden: next.hidden as ContextSectionId[],
         },
       };
     });
   };
 
-  const moveSection = (index: number, delta: -1 | 1) => {
-    setDraft((prev) => {
+  const toggleActiveSection = (id: string) => {
+    updateActiveLayout((cur) => {
+      const hiddenSet = new Set(cur.hidden);
+      if (hiddenSet.has(id)) hiddenSet.delete(id);
+      else hiddenSet.add(id);
+      return { ...cur, hidden: Array.from(hiddenSet) };
+    });
+  };
+
+  const moveActiveSection = (index: number, delta: -1 | 1) => {
+    updateActiveLayout((cur) => {
       const targetIndex = index + delta;
-      if (targetIndex < 0 || targetIndex >= prev.layout.order.length) return prev;
-      const nextOrder = [...prev.layout.order];
+      if (targetIndex < 0 || targetIndex >= cur.order.length) return cur;
+      const nextOrder = [...cur.order];
       const [moved] = nextOrder.splice(index, 1);
       nextOrder.splice(targetIndex, 0, moved);
-      return {
-        ...prev,
-        layout: {
-          ...prev.layout,
-          order: nextOrder,
-        },
-      };
+      return { ...cur, order: nextOrder };
     });
   };
 
-  const reorderByDrop = (fromId: DashboardSectionId, toId: DashboardSectionId) => {
+  const reorderActiveByDrop = (fromId: string, toId: string) => {
     if (fromId === toId) return;
-    setDraft((prev) => {
-      const fromIdx = prev.layout.order.indexOf(fromId);
-      const toIdx = prev.layout.order.indexOf(toId);
-      if (fromIdx < 0 || toIdx < 0) return prev;
-      const nextOrder = [...prev.layout.order];
+    updateActiveLayout((cur) => {
+      const fromIdx = cur.order.indexOf(fromId);
+      const toIdx = cur.order.indexOf(toId);
+      if (fromIdx < 0 || toIdx < 0) return cur;
+      const nextOrder = [...cur.order];
       const [moved] = nextOrder.splice(fromIdx, 1);
       nextOrder.splice(toIdx, 0, moved);
-      return {
-        ...prev,
-        layout: {
-          ...prev.layout,
-          order: nextOrder,
-        },
-      };
+      return { ...cur, order: nextOrder };
     });
   };
 
-  const resetLayout = () => {
-    setDraft((prev) => ({
-      ...prev,
-      layout: {
-        order: [...DEFAULT_ORDER],
-        hidden: [],
-      },
+  const resetActiveLayout = () => {
+    updateActiveLayout(() => ({
+      order: layoutTab === 'overview' ? [...DEFAULT_ORDER] : [...DEFAULT_CONTEXT_SECTION_ORDER],
+      hidden: [],
     }));
   };
 
-  const isLayoutCustomized =
-    draft.layout.hidden.length > 0 ||
-    draft.layout.order.some((id, idx) => id !== DEFAULT_ORDER[idx]);
+  const activeLayout = layoutTab === 'overview' ? draft.layout : currentContextLayout;
+  const activeDefaultOrder: readonly string[] =
+    layoutTab === 'overview' ? DEFAULT_ORDER : DEFAULT_CONTEXT_SECTION_ORDER;
+  const isActiveLayoutCustomized =
+    activeLayout.hidden.length > 0 ||
+    activeLayout.order.some((id, idx) => id !== activeDefaultOrder[idx]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -672,29 +733,61 @@ export function SettingsModal({
           </div>
         </div>
 
-        {/* Dashboard Sections: Reorder & Toggle */}
         <div className="space-y-2.5 pt-3 border-t border-[var(--border-hairline)]">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-xs font-mono uppercase tracking-wider text-[var(--ink-tertiary)] flex items-center gap-1.5">
               <LayoutGrid className="w-3.5 h-3.5 text-[var(--tool-antigravity)]" />
-              Dashboard Sections (Drag or Toggle)
+              Page Sections (Drag or Toggle)
             </h2>
-            {isLayoutCustomized && (
-              <button
-                type="button"
-                onClick={resetLayout}
-                className="inline-flex items-center gap-1 text-[11px] font-mono text-[var(--accent-teal)] hover:underline cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Reset layout
-              </button>
-            )}
+
+            <div className="flex items-center gap-2">
+              <div className="relative inline-grid grid-cols-2 rounded-lg glass-control p-0.5 text-[11px] font-mono select-none">
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-[calc((100%-4px)/2)] rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] transition-transform duration-200 ease-out motion-reduce:transition-none ${
+                    layoutTab === 'context' ? 'translate-x-full' : 'translate-x-0'
+                  }`}
+                />
+                {(['overview', 'context'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => {
+                      setLayoutTab(tab);
+                      setDraggedId(null);
+                      setDragOverId(null);
+                    }}
+                    className={`relative z-10 px-2.5 py-0.5 rounded-md capitalize transition-colors cursor-pointer ${
+                      layoutTab === tab
+                        ? 'text-[var(--accent-teal)] font-semibold'
+                        : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                ))}
+              </div>
+
+              {isActiveLayoutCustomized && (
+                <button
+                  type="button"
+                  onClick={resetActiveLayout}
+                  className="inline-flex items-center gap-1 text-[11px] font-mono text-[var(--accent-teal)] hover:underline cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="space-y-1.5">
-            {draft.layout.order.map((sectionId, idx) => {
-              const meta = SECTION_META[sectionId];
-              const isHidden = draft.layout.hidden.includes(sectionId);
+            {activeLayout.order.map((sectionId, idx, orderList) => {
+              const meta =
+                layoutTab === 'overview'
+                  ? SECTION_META[sectionId as DashboardSectionId]
+                  : CONTEXT_SECTION_META[sectionId as ContextSectionId];
+              const isHidden = (activeLayout.hidden as readonly string[]).includes(sectionId);
               const isDragOver = dragOverId === sectionId && draggedId !== sectionId;
 
               return (
@@ -715,8 +808,8 @@ export function SettingsModal({
                   }}
                   onDrop={(e) => {
                     e.preventDefault();
-                    const src = (e.dataTransfer.getData('text/plain') as DashboardSectionId) || draggedId;
-                    if (src) reorderByDrop(src, sectionId);
+                    const src = e.dataTransfer.getData('text/plain') || draggedId;
+                    if (src) reorderActiveByDrop(src, sectionId);
                     setDraggedId(null);
                     setDragOverId(null);
                   }}
@@ -740,8 +833,12 @@ export function SettingsModal({
                       <GripVertical className="w-4 h-4" />
                     </span>
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-[var(--ink-primary)] truncate">{meta.title}</div>
-                      <div className="text-[10.5px] text-[var(--ink-tertiary)] truncate">{meta.subtitle}</div>
+                      <div className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                        {meta.title}
+                      </div>
+                      <div className="text-[10.5px] text-[var(--ink-tertiary)] truncate">
+                        {meta.subtitle}
+                      </div>
                     </div>
                   </div>
 
@@ -749,7 +846,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       disabled={idx === 0}
-                      onClick={() => moveSection(idx, -1)}
+                      onClick={() => moveActiveSection(idx, -1)}
                       aria-label={`Move ${meta.title} up`}
                       title="Move up"
                       className="h-7 w-7 rounded-md glass-control hover:border-[var(--border-strong)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] flex items-center justify-center transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
@@ -758,8 +855,8 @@ export function SettingsModal({
                     </button>
                     <button
                       type="button"
-                      disabled={idx === draft.layout.order.length - 1}
-                      onClick={() => moveSection(idx, 1)}
+                      disabled={idx === orderList.length - 1}
+                      onClick={() => moveActiveSection(idx, 1)}
                       aria-label={`Move ${meta.title} down`}
                       title="Move down"
                       className="h-7 w-7 rounded-md glass-control hover:border-[var(--border-strong)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] flex items-center justify-center transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
@@ -768,7 +865,7 @@ export function SettingsModal({
                     </button>
                     <button
                       type="button"
-                      onClick={() => toggleSection(sectionId)}
+                      onClick={() => toggleActiveSection(sectionId)}
                       aria-pressed={!isHidden}
                       aria-label={isHidden ? `Show ${meta.title}` : `Hide ${meta.title}`}
                       title={isHidden ? 'Show section' : 'Hide section'}

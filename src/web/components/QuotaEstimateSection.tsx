@@ -442,10 +442,9 @@ export function QuotaEstimateSection({
 
   return (
     <>
-      {/* KPI Card 4: Live Remaining Quota */}
-      <div className="glass-panel glass-interactive rounded-2xl p-5 flex flex-col">
-        <div className="flex items-center justify-between gap-2 mb-3">
-          <div className="flex items-center gap-1.5 min-w-0">
+      <div className="quota-kpi-card glass-panel glass-interactive rounded-2xl p-5 flex flex-col">
+        <div className="quota-card-header mb-3">
+          <div className="quota-card-title flex items-center gap-1.5 min-w-0">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)] truncate">
               Remaining Quota
             </span>
@@ -457,48 +456,47 @@ export function QuotaEstimateSection({
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {toolFilter === 'all' && (
-              <div
-                className="inline-flex items-center rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-hairline)] p-0.5"
-                role="group"
-                aria-label="Switch quota provider"
-              >
-                {PROVIDER_ORDER.map((p) => {
-                  const selected = effectiveCardTool === p;
-                  const headline = pickBottleneckWindow(effectiveQuotas[p]);
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => setSelectedCardTool(p)}
-                      className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-mono font-semibold transition-colors cursor-pointer ${
-                        selected
-                          ? 'bg-[var(--table-hover)] text-[var(--ink-primary)]'
-                          : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)]'
-                      }`}
-                      style={selected ? { color: PROVIDER_META[p].accent } : undefined}
-                      title={`${PROVIDER_META[p].label}: ${
-                        headline?.remainingPercent != null
-                          ? `${formatDisplayPercent(headline.remainingPercent)} left`
-                          : effectiveQuotas[p].status
-                      }`}
-                    >
-                      {PROVIDER_META[p].shortCode}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={() => openModal(effectiveCardTool)}
-              className="p-2 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-[var(--accent-amber)] hover:brightness-110 active:scale-95 transition shrink-0 cursor-pointer"
-              title="Inspect live provider windows & diagnostics"
+          {toolFilter === 'all' && (
+            <div
+              className="quota-provider-switcher inline-flex items-center rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-hairline)] p-0.5 shrink-0"
+              role="group"
+              aria-label="Switch quota provider"
             >
-              <Gauge className="w-4 h-4" />
-            </button>
-          </div>
+              {PROVIDER_ORDER.map((p) => {
+                const selected = effectiveCardTool === p;
+                const headline = pickBottleneckWindow(effectiveQuotas[p]);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setSelectedCardTool(p)}
+                    className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-mono font-semibold text-center transition-colors cursor-pointer ${
+                      selected
+                        ? 'bg-[var(--table-hover)] text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)]'
+                    }`}
+                    style={selected ? { color: PROVIDER_META[p].accent } : undefined}
+                    title={`${PROVIDER_META[p].label}: ${
+                      headline?.remainingPercent != null
+                        ? `${formatDisplayPercent(headline.remainingPercent)} left`
+                        : effectiveQuotas[p].status
+                    }`}
+                  >
+                    {PROVIDER_META[p].shortCode}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => openModal(effectiveCardTool)}
+            className="quota-gauge-btn p-2 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-[var(--accent-amber)] hover:brightness-110 active:scale-95 transition shrink-0 cursor-pointer"
+            title="Inspect live provider windows & diagnostics"
+          >
+            <Gauge className="w-4 h-4" />
+          </button>
         </div>
 
         <div className="mb-3">
@@ -513,15 +511,18 @@ export function QuotaEstimateSection({
                 const shortTag = formatShortWindowTag(win);
                 const color = getBarColor(effectiveCardTool, win.remainingPercent);
                 return (
-                  <div key={win.id} className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                  <div
+                    key={win.id}
+                    className="quota-hero-row flex flex-wrap items-center justify-between gap-x-2 gap-y-1 min-w-0"
+                  >
+                    <div className="flex items-center gap-2 shrink-0">
                       <span className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[10px] font-mono font-semibold uppercase text-[var(--ink-secondary)] w-7 text-center shrink-0">
                         {shortTag}
                       </span>
                       <button
                         type="button"
                         onClick={() => openModal(effectiveCardTool)}
-                        className="text-2xl font-bold font-mono tabular tracking-tight leading-none hover:opacity-85 transition-opacity cursor-pointer text-left"
+                        className="quota-hero-pct text-2xl font-bold font-mono tabular tracking-tight leading-none hover:opacity-85 transition-opacity cursor-pointer text-left whitespace-nowrap"
                         style={{ color }}
                         title={
                           win.remainingPercent != null
@@ -540,16 +541,28 @@ export function QuotaEstimateSection({
                           ? `Exact local reset time: ${localClk}`
                           : 'Click to view full reset details'
                       }
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--bg-subcard)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] text-[10px] font-mono tabular text-[var(--ink-secondary)] cursor-pointer transition-colors shrink-0"
+                      className="quota-reset-pill inline-flex items-center gap-1 min-w-0 max-w-full px-1.5 py-0.5 rounded-md bg-[var(--bg-subcard)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] text-[10px] font-mono tabular text-[var(--ink-secondary)] cursor-pointer transition-colors"
                     >
-                      <Clock className="w-2.5 h-2.5 shrink-0 text-[var(--ink-tertiary)]" />
-                      <span>
-                        {cd.state === 'idle'
-                          ? 'Ready'
-                          : cd.state === 'refreshing'
-                            ? 'Updating...'
-                            : `in ${cd.formatted}${localClk ? ` · ${localClk}` : ''}`}
+                      <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                        <Clock className="w-2.5 h-2.5 shrink-0 text-[var(--ink-tertiary)]" aria-hidden="true" />
+                        <span>
+                          {cd.state === 'idle'
+                            ? 'Ready'
+                            : cd.state === 'refreshing'
+                              ? 'Updating...'
+                              : `in ${cd.formatted}`}
+                        </span>
                       </span>
+                      {cd.state !== 'idle' && cd.state !== 'refreshing' && localClk && (
+                        <>
+                          <span className="quota-reset-sep text-[var(--ink-tertiary)]" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="quota-reset-local whitespace-nowrap text-[var(--ink-tertiary)]">
+                            {localClk}
+                          </span>
+                        </>
+                      )}
                     </button>
                   </div>
                 );
@@ -643,7 +656,7 @@ export function QuotaEstimateSection({
                       key={win.id}
                       type="button"
                       onClick={() => openModal(effectiveCardTool)}
-                      className="w-full grid grid-cols-[5.75rem_minmax(2rem,1fr)_auto] items-center gap-2 text-left group cursor-pointer"
+                      className="quota-footer-row w-full grid grid-cols-[minmax(0,5.85rem)_minmax(1.5rem,1fr)_auto] items-center gap-2 text-left group cursor-pointer"
                       title={`${titlePrefix}: ${win.remainingPercent ?? '—'}% left${
                         cd.state === 'idle'
                           ? ' · Ready'
@@ -667,7 +680,7 @@ export function QuotaEstimateSection({
                           }}
                         />
                       </div>
-                      <span className="text-[10px] font-mono tabular text-right whitespace-nowrap min-w-[5.25rem]">
+                      <span className="text-[10px] font-mono tabular text-right whitespace-nowrap shrink-0">
                         <span className="font-semibold" style={{ color }}>
                           {formatDisplayPercent(win.remainingPercent)}
                         </span>
@@ -718,7 +731,7 @@ export function QuotaEstimateSection({
         aria-labelledby="quota-modal-title"
         className="dash-dialog w-[min(calc(100vw-1rem),44rem)]"
       >
-        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--border-hairline)] flex items-start justify-between gap-3 bg-[var(--bg-modal-band)] shrink-0">
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--border-hairline)] flex flex-wrap items-start justify-between gap-2.5 sm:gap-3 bg-[var(--bg-modal-band)] shrink-0">
           <div className="flex items-start gap-3 min-w-0">
             <div className="p-2 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-[var(--accent-amber)] mt-0.5 shrink-0">
               <Gauge className="w-4 h-4" />
@@ -773,7 +786,7 @@ export function QuotaEstimateSection({
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4">
           {/* Provider Tabs */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center rounded-xl bg-[var(--bg-subcard)] border border-[var(--border-hairline)] p-1 gap-1">
+            <div className="inline-flex items-center rounded-xl bg-[var(--bg-subcard)] border border-[var(--border-hairline)] p-1 gap-1 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {PROVIDER_ORDER.map((p) => {
                 const snap = effectiveQuotas[p];
                 const isSelected = modalTool === p;
@@ -783,7 +796,7 @@ export function QuotaEstimateSection({
                     key={p}
                     type="button"
                     onClick={() => setModalTool(p)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono transition-colors cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono shrink-0 whitespace-nowrap transition-colors cursor-pointer ${
                       isSelected
                         ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-semibold border border-[var(--border-hairline)]'
                         : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'

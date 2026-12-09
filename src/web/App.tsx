@@ -91,11 +91,24 @@ import type {
   ToolSource,
   UserSettings,
 } from '../core/types';
+import { DEFAULT_CONTEXT_SECTION_ORDER } from '../core/context';
 import { AmbientBackdrop } from './components/AmbientBackdrop';
+import { ContextUsagePage } from './components/ContextUsagePage';
 import { DeletedChatsModal } from './components/DeletedChatsModal';
 import { HeatmapAndWorkspaces } from './components/HeatmapAndWorkspaces';
 import { QuotaEstimateSection } from './components/QuotaEstimateSection';
 import { SettingsModal } from './components/SettingsModal';
+
+type DashboardPage = 'overview' | 'context';
+
+function readInitialDashboardPage(): DashboardPage {
+  try {
+    const hash = window.location.hash.replace(/^#/, '').toLowerCase();
+    if (hash === 'context') return 'context';
+  } catch {
+  }
+  return 'overview';
+}
 
 const DEFAULT_SECTION_ORDER: DashboardSectionId[] = [
   'kpis',
@@ -110,6 +123,10 @@ const FALLBACK_SETTINGS: UserSettings = {
   includeDeletedInTotals: true,
   layout: {
     order: DEFAULT_SECTION_ORDER,
+    hidden: [],
+  },
+  contextLayout: {
+    order: DEFAULT_CONTEXT_SECTION_ORDER,
     hidden: [],
   },
   trackingStartAt: {
@@ -712,7 +729,48 @@ export default function App() {
       // ignore storage quota/privacy restrictions
     }
   };
+  const [activePage, setActivePage] = useState<DashboardPage>(readInitialDashboardPage);
+  const [hasSwitchedPage, setHasSwitchedPage] = useState<boolean>(false);
+  const activePageRef = useRef<DashboardPage>(activePage);
+  activePageRef.current = activePage;
   const [sortBy, setSortBy] = useState<WorkspaceSortField>('lastActiveAt');
+
+  const transitionToPage = (nextPage: DashboardPage) => {
+    const prevPage = activePageRef.current;
+    if (nextPage === prevPage) return;
+    setHasSwitchedPage(true);
+    setActivePage(nextPage);
+    try {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    } catch {
+    }
+  };
+
+  useEffect(() => {
+    const syncPageFromUrl = () => {
+      transitionToPage(readInitialDashboardPage());
+    };
+    window.addEventListener('hashchange', syncPageFromUrl);
+    window.addEventListener('popstate', syncPageFromUrl);
+    return () => {
+      window.removeEventListener('hashchange', syncPageFromUrl);
+      window.removeEventListener('popstate', syncPageFromUrl);
+    };
+  }, []);
+
+  const navigateToPage = (nextPage: DashboardPage, e?: React.MouseEvent<HTMLAnchorElement>) => {
+    if (e) e.preventDefault();
+    if (nextPage === activePageRef.current) return;
+    try {
+      const targetHash = nextPage === 'context' ? '#context' : '';
+      if (window.location.hash !== targetHash) {
+        const nextUrl = `${window.location.pathname}${window.location.search}${targetHash}`;
+        window.history.pushState(null, '', nextUrl);
+      }
+    } catch {
+    }
+    transitionToPage(nextPage);
+  };
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Set<string>>(new Set());
   const [expandedChats, setExpandedChats] = useState<Set<string>>(new Set());
@@ -2064,17 +2122,19 @@ export default function App() {
       <header className="dash-header animate-burn-header">
         <div
           ref={dashHeaderInnerRef}
-          className="dash-header-inner max-w-7xl xl:max-w-[1440px] 2xl:max-w-[1600px] mx-auto px-3 sm:px-5 py-2.5 lg:py-2 flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-2.5 xl:gap-x-3 gap-y-2"
+          className={`dash-header-inner max-w-7xl xl:max-w-[1440px] 2xl:max-w-[1600px] mx-auto px-3 sm:px-4 2xl:px-5 py-2 flex flex-wrap ${
+            activePage === 'context' ? 'min-[900px]:flex-nowrap' : 'min-[1160px]:flex-nowrap'
+          } items-center gap-x-2 xl:gap-x-3 gap-y-2`}
         >
           {/* Brand & Live Status */}
-          <div className="order-1 flex items-center gap-2.5 min-w-0 shrink-0 group">
+          <div className="order-1 flex items-center gap-2 sm:gap-2.5 min-w-0 shrink-0 group">
             <img
               src="/logo.svg"
               alt="ai-burnrate-tool"
               className="h-8 w-8 rounded-lg border border-[var(--border-hairline)] shadow-sm shrink-0 transition-transform duration-200 group-hover:scale-105"
             />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <span className="font-bold tracking-tight text-[var(--ink-primary)] text-sm sm:text-[15px] whitespace-nowrap">
                   ai-burnrate-tool
                 </span>
@@ -2093,7 +2153,7 @@ export default function App() {
                 </span>
               </div>
               <p
-                className="text-[11px] text-[var(--ink-tertiary)] font-mono hidden xl:block max-w-[240px] 2xl:max-w-[360px] truncate"
+                className="text-[11px] text-[var(--ink-tertiary)] font-mono hidden 2xl:block max-w-[300px] truncate"
                 title={`Watching ${snapshot.watchedPaths.join(' & ')}`}
               >
                 Watching {snapshot.watchedPaths.join(' & ')} {lastSyncTime && `• Synced ${lastSyncTime}`}
@@ -2101,12 +2161,56 @@ export default function App() {
             </div>
           </div>
 
+          <nav
+            aria-label="Primary"
+            className="order-3 sm:order-2 w-full sm:w-auto relative inline-grid grid-cols-2 rounded-lg glass-control p-1 text-[11px] xl:text-xs font-mono shrink-0 select-none"
+          >
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/2)] rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] transition-transform duration-200 ease-out motion-reduce:transition-none ${
+                activePage === 'context' ? 'translate-x-full' : 'translate-x-0'
+              }`}
+            />
+            <a
+              href="#overview"
+              aria-current={activePage === 'overview' ? 'page' : undefined}
+              onClick={(e) => navigateToPage('overview', e)}
+              className={`dash-nav-link relative z-10 px-2 xl:px-2.5 py-1 rounded-md whitespace-nowrap inline-flex items-center justify-center gap-1.5 transition-colors duration-200 ${
+                activePage === 'overview'
+                  ? 'text-[var(--accent-teal)] font-semibold'
+                  : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] font-medium'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Overview</span>
+            </a>
+            <a
+              href="#context"
+              aria-current={activePage === 'context' ? 'page' : undefined}
+              onClick={(e) => navigateToPage('context', e)}
+              className={`dash-nav-link relative z-10 px-2 xl:px-2.5 py-1 rounded-md whitespace-nowrap inline-flex items-center justify-center gap-1.5 transition-colors duration-200 ${
+                activePage === 'context'
+                  ? 'text-[var(--accent-teal)] font-semibold'
+                  : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] font-medium'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Context</span>
+            </a>
+          </nav>
+
           {/* Primary Filters: Tool, Time Range, Currency */}
-          <div className="order-3 lg:order-2 w-full lg:w-auto lg:ml-auto flex flex-wrap lg:flex-nowrap items-center gap-1.5 sm:gap-2 shrink-0">
+          <div
+            className={`order-4 w-full pt-1.5 border-t border-[var(--border-hairline)] flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0 ${
+              activePage === 'context'
+                ? 'min-[900px]:order-3 min-[900px]:w-auto min-[900px]:ml-auto min-[900px]:pt-0 min-[900px]:border-t-0 min-[900px]:flex-nowrap'
+                : 'min-[1160px]:order-3 min-[1160px]:w-auto min-[1160px]:ml-auto min-[1160px]:pt-0 min-[1160px]:border-t-0 min-[1160px]:flex-nowrap'
+            }`}
+          >
             {/* Tool Filter (with smooth sliding indicator) */}
             <div
               ref={toolGroupRef}
-              className="relative inline-flex items-center gap-0.5 rounded-lg glass-control p-1 text-[11px] sm:text-xs shrink-0 select-none max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              className="relative inline-flex items-center gap-0.5 rounded-lg glass-control p-1 text-[11px] xl:text-xs shrink-0 select-none max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
               {toolPill.ready && (
                 <span
@@ -2132,7 +2236,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('all')}
-                className={`relative z-10 px-2 xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 cursor-pointer ${
+                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 cursor-pointer ${
                   toolFilter === 'all'
                     ? 'text-[var(--ink-primary)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2146,7 +2250,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('antigravity')}
-                className={`relative z-10 px-2 xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
+                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
                   toolFilter === 'antigravity'
                     ? 'text-[var(--tool-antigravity)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2161,7 +2265,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('claude')}
-                className={`relative z-10 px-2 xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
+                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
                   toolFilter === 'claude'
                     ? 'text-[var(--tool-claude)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2176,7 +2280,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('codex')}
-                className={`relative z-10 px-2 xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
+                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
                   toolFilter === 'codex'
                     ? 'text-[var(--tool-codex)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2187,69 +2291,76 @@ export default function App() {
               </button>
             </div>
 
-            {/* Time Range Selector */}
-            <div className="relative inline-grid grid-cols-4 rounded-lg glass-control p-1 text-[11px] sm:text-xs font-mono shrink-0 select-none">
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/4)] rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] transition-transform duration-200 ease-out motion-reduce:transition-none"
-                style={{
-                  transform: `translateX(${activeRangePillIdx * 100}%)`,
-                }}
-              />
-              {DASHBOARD_TIME_RANGES.map((range) => {
-                const isSelected = range === 'month' ? timeRange === 'month' || timeRange === '30d' : timeRange === range;
-                return (
+            {activePage === 'overview' && (
+              <>
+                <div className="relative inline-grid grid-cols-4 rounded-lg glass-control p-1 text-[11px] xl:text-xs font-mono shrink-0 select-none">
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/4)] rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] transition-transform duration-200 ease-out motion-reduce:transition-none"
+                    style={{
+                      transform: `translateX(${activeRangePillIdx * 100}%)`,
+                    }}
+                  />
+                  {DASHBOARD_TIME_RANGES.map((range) => {
+                    const isSelected = range === 'month' ? timeRange === 'month' || timeRange === '30d' : timeRange === range;
+                    return (
+                      <button
+                        type="button"
+                        key={range}
+                        onClick={() => selectTimeRange(range)}
+                        className={`relative z-10 px-1.5 xl:px-2 py-1 rounded-md uppercase font-medium whitespace-nowrap text-center transition-colors duration-200 cursor-pointer ${
+                          isSelected
+                            ? 'text-[var(--accent-teal)] font-semibold'
+                            : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
+                        }`}
+                      >
+                        {range === 'month' ? 'Month' : range}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="relative inline-grid grid-cols-2 rounded-lg glass-control p-1 text-[11px] xl:text-xs font-mono shrink-0 select-none">
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/2)] rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] transition-transform duration-200 ease-out motion-reduce:transition-none ${
+                      currency === 'EUR' ? 'translate-x-full' : 'translate-x-0'
+                    }`}
+                  />
                   <button
                     type="button"
-                    key={range}
-                    onClick={() => selectTimeRange(range)}
-                    className={`relative z-10 px-1.5 sm:px-2 xl:px-2.5 py-1 rounded-md uppercase font-medium whitespace-nowrap text-center transition-colors duration-200 cursor-pointer ${
-                      isSelected
+                    onClick={() => toggleCurrency('USD')}
+                    className={`relative z-10 px-1.5 sm:px-2 py-1 min-w-[46px] xl:min-w-[50px] text-center rounded-md font-medium whitespace-nowrap transition-colors duration-200 cursor-pointer ${
+                      currency === 'USD'
                         ? 'text-[var(--accent-teal)] font-semibold'
                         : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
                     }`}
                   >
-                    {range === 'month' ? 'Month' : range}
+                    $ USD
                   </button>
-                );
-              })}
-            </div>
-
-            {/* Currency Toggle ($ USD / € EUR) */}
-            <div className="relative inline-grid grid-cols-2 rounded-lg glass-control p-1 text-[11px] sm:text-xs font-mono shrink-0 select-none">
-              <span
-                aria-hidden="true"
-                className={`pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/2)] rounded-md bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] transition-transform duration-200 ease-out motion-reduce:transition-none ${
-                  currency === 'EUR' ? 'translate-x-full' : 'translate-x-0'
-                }`}
-              />
-              <button
-                type="button"
-                onClick={() => toggleCurrency('USD')}
-                className={`relative z-10 px-1.5 sm:px-2 py-1 min-w-[48px] sm:min-w-[52px] text-center rounded-md font-medium whitespace-nowrap transition-colors duration-200 cursor-pointer ${
-                  currency === 'USD'
-                    ? 'text-[var(--accent-teal)] font-semibold'
-                    : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                $ USD
-              </button>
-              <button
-                type="button"
-                onClick={() => toggleCurrency('EUR')}
-                className={`relative z-10 px-1.5 sm:px-2 py-1 min-w-[48px] sm:min-w-[52px] text-center rounded-md font-medium whitespace-nowrap transition-colors duration-200 cursor-pointer ${
-                  currency === 'EUR'
-                    ? 'text-[var(--accent-teal)] font-semibold'
-                    : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                € EUR
-              </button>
-            </div>
+                  <button
+                    type="button"
+                    onClick={() => toggleCurrency('EUR')}
+                    className={`relative z-10 px-1.5 sm:px-2 py-1 min-w-[46px] xl:min-w-[50px] text-center rounded-md font-medium whitespace-nowrap transition-colors duration-200 cursor-pointer ${
+                      currency === 'EUR'
+                        ? 'text-[var(--accent-teal)] font-semibold'
+                        : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    € EUR
+                  </button>
+                </div>
+              </>
+            )}
           </div>
 
-          {/* Utility Icon Actions: Theme, Settings & Rescan (Row 1 right on <lg, far right on lg+) */}
-          <div className="order-2 lg:order-3 inline-flex items-center gap-1.5 shrink-0">
+          <div
+            className={`order-2 sm:order-3 ml-auto inline-flex items-center gap-1.5 shrink-0 ${
+              activePage === 'context'
+                ? 'min-[900px]:order-4 min-[900px]:ml-0'
+                : 'min-[1160px]:order-4 min-[1160px]:ml-0'
+            }`}
+          >
             {/* Two-State Light / Dark Theme Toggle (CSS-branched options) */}
             <button
               id="theme-toggle-btn"
@@ -2300,7 +2411,10 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-7xl xl:max-w-[1440px] 2xl:max-w-[1600px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5">
+      <main
+        data-page-switched={hasSwitchedPage ? 'true' : undefined}
+        className="dash-main-stage flex-1 max-w-7xl xl:max-w-[1440px] 2xl:max-w-[1600px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5"
+      >
         {/* Live Event Banner if a file just updated */}
         {lastChangedFile && (
           <div
@@ -2320,6 +2434,21 @@ export default function App() {
           </div>
         )}
 
+        {activePage === 'context' ? (
+          <ContextUsagePage
+            snapshot={snapshot}
+            toolFilter={toolFilter}
+            layout={userSettings.contextLayout}
+            onOpenSettings={() => setIsSettingsOpen(true)}
+            onRestoreDefaultLayout={() =>
+              void saveSettings({
+                ...userSettings,
+                contextLayout: { order: DEFAULT_CONTEXT_SECTION_ORDER, hidden: [] },
+              })
+            }
+          />
+        ) : (
+          <>
         {/* Active Per-Tool Tracking Reset Banner */}
         {activeTrackingCutoffs.length > 0 && (
           <div
@@ -4834,6 +4963,8 @@ export default function App() {
             </button>
           </div>
         ) : null}
+          </>
+        )}
       </main>
 
       {/* Deleted Chats Popup Modal */}
@@ -4865,6 +4996,7 @@ export default function App() {
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         settings={userSettings}
+        activePage={activePage}
         hooksStatus={snapshot.hooksStatus}
         currency={currency}
         onSave={saveSettings}

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { canonicalizeToolSubscriptionUsd } from './analytics.js';
+import { DEFAULT_CONTEXT_SECTION_ORDER } from './context.js';
 import type { DashboardSectionId, UserSettings } from './types.js';
 
 export const DEFAULT_SECTION_ORDER: DashboardSectionId[] = [
@@ -13,6 +14,7 @@ export const DEFAULT_SECTION_ORDER: DashboardSectionId[] = [
 ];
 
 const VALID_SECTION_IDS = new Set<string>(DEFAULT_SECTION_ORDER);
+const VALID_CONTEXT_SECTION_IDS = new Set<string>(DEFAULT_CONTEXT_SECTION_ORDER);
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   subscriptions: {
@@ -24,6 +26,10 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   experimentalQuota: true,
   layout: {
     order: [...DEFAULT_SECTION_ORDER],
+    hidden: [],
+  },
+  contextLayout: {
+    order: [...DEFAULT_CONTEXT_SECTION_ORDER],
     hidden: [],
   },
   trackingStartAt: {
@@ -55,37 +61,42 @@ function clampNonNegative(val: unknown, fallback: number, max = 100_000): number
   return Math.min(max, Math.max(0, Number(val.toFixed(4))));
 }
 
-function sanitizeLayout(rawLayout: unknown, baseLayout: UserSettings['layout']): UserSettings['layout'] {
+function sanitizeSectionLayout<T extends string>(
+  rawLayout: unknown,
+  defaultOrder: readonly T[],
+  validIds: ReadonlySet<string>,
+  baseLayout: { order: T[]; hidden: T[] }
+): { order: T[]; hidden: T[] } {
   const layoutObj =
     rawLayout && typeof rawLayout === 'object' ? (rawLayout as Record<string, unknown>) : null;
 
-  let order: DashboardSectionId[];
+  let order: T[];
   if (layoutObj && Array.isArray(layoutObj.order)) {
-    const seen = new Set<DashboardSectionId>();
+    const seen = new Set<T>();
     order = [];
     for (const item of layoutObj.order) {
-      if (typeof item === 'string' && VALID_SECTION_IDS.has(item)) {
-        const id = item as DashboardSectionId;
+      if (typeof item === 'string' && validIds.has(item)) {
+        const id = item as T;
         if (!seen.has(id)) {
           seen.add(id);
           order.push(id);
         }
       }
     }
-    for (const id of DEFAULT_SECTION_ORDER) {
+    for (const id of defaultOrder) {
       if (!seen.has(id)) order.push(id);
     }
   } else {
     order = [...baseLayout.order];
   }
 
-  let hidden: DashboardSectionId[];
+  let hidden: T[];
   if (layoutObj && Array.isArray(layoutObj.hidden)) {
-    const seen = new Set<DashboardSectionId>();
+    const seen = new Set<T>();
     hidden = [];
     for (const item of layoutObj.hidden) {
-      if (typeof item === 'string' && VALID_SECTION_IDS.has(item)) {
-        const id = item as DashboardSectionId;
+      if (typeof item === 'string' && validIds.has(item)) {
+        const id = item as T;
         if (!seen.has(id)) {
           seen.add(id);
           hidden.push(id);
@@ -162,7 +173,18 @@ export function sanitizeUserSettings(raw: unknown, base: UserSettings = DEFAULT_
       typeof obj.experimentalQuota === 'boolean'
         ? obj.experimentalQuota
         : (base.experimentalQuota ?? true),
-    layout: sanitizeLayout(obj.layout, base.layout),
+    layout: sanitizeSectionLayout(
+      obj.layout,
+      DEFAULT_SECTION_ORDER,
+      VALID_SECTION_IDS,
+      base.layout
+    ),
+    contextLayout: sanitizeSectionLayout(
+      obj.contextLayout,
+      DEFAULT_CONTEXT_SECTION_ORDER,
+      VALID_CONTEXT_SECTION_IDS,
+      base.contextLayout ?? { order: [...DEFAULT_CONTEXT_SECTION_ORDER], hidden: [] }
+    ),
     trackingStartAt: {
       antigravity:
         rawTracking && 'antigravity' in rawTracking
