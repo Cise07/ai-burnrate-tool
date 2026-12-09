@@ -18,7 +18,7 @@ See live token usage, **pay-as-you-go API equivalent spend (`$` / `€`)**, Prom
 <br />
 
 <a href="https://cise07.github.io/ai-burnrate-tool/">
-  <img src="https://raw.githubusercontent.com/Cise07/ai-burnrate-tool/main/assets/demo.gif?v=1.5.0" alt="ai-burnrate-tool v1.5.0 live Liquid Glass dashboard demo (Overview, Context monitor, Dark & Light themes)" width="100%" />
+  <img src="https://raw.githubusercontent.com/Cise07/ai-burnrate-tool/main/assets/demo.gif?v=1.5.0-2" alt="ai-burnrate-tool v1.5.0 live Liquid Glass dashboard demo (Overview, Context monitor, Dark & Light themes)" width="100%" />
 </a>
 
 <sub>🌐 Interactive demo on the <a href="https://cise07.github.io/ai-burnrate-tool/"><b>official website</b></a>.</sub>
