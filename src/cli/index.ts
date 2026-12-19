@@ -13,9 +13,11 @@ import { installAutoArchiveHooks, uninstallAutoArchiveHooks } from '../core/hook
 import { scanAllLogs, syncSingleTranscriptToLedger } from '../core/parser.js';
 import {
   getPackageRoot,
+  hasUnresolvedModels,
   PRICING_SYNC_TTL_MS,
   releasePricingSyncLock,
   syncOfficialPricing,
+  syncPricingIfUnknownModelsDetected,
   tryClaimBackgroundPricingSync,
 } from '../core/pricing.js';
 import {
@@ -353,7 +355,6 @@ async function main() {
 
   if (opts.exportBackup) {
     try {
-      // Reconcile current live transcripts into the ledger first so the backup is complete
       scanAllLogs(false);
       const targetArg = typeof opts.exportBackup === 'string' ? opts.exportBackup : undefined;
       const exported = exportBackupToFile(targetArg);
@@ -376,7 +377,6 @@ async function main() {
     try {
       const mode = opts.replace ? 'replace' : 'merge';
       const result = importBackupFromFile(opts.importBackup, { mode });
-      // Immediately reconcile live local transcripts so active chats on this PC stay active
       scanAllLogs(true);
       console.log(
         `\n  ${pc.green('✓')} Imported Burnrate backup (${pc.bold(result.mode)} mode) from ${pc.cyan(path.resolve(opts.importBackup))}.`
@@ -624,9 +624,17 @@ async function main() {
     console.log(
       `${pc.dim(`[${timeStr}]`)} ${pc.green('● SSE Sync')} ${pc.dim('←')} ${pc.cyan(changedPath)}`
     );
+    if (hasUnresolvedModels()) {
+      void syncPricingIfUnknownModelsDetected()
+        .then((syncRes) => {
+          if (syncRes.updated) {
+            server.broadcast(scanAllLogs(true), 'model-autodiscovery');
+          }
+        })
+        .catch(() => undefined);
+    }
   }, snapshot);
 
-  // Periodic background pricing check (ETag 304 -> zero bytes when unchanged)
   const pricingRefreshInterval = setInterval(() => {
     void syncOfficialPricing()
       .then((res) => {
@@ -693,7 +701,6 @@ async function main() {
     }
   }
 
-  // Non-blocking background sync for fresh telemetry & tariffs right after opening UI
   if (loadUserSettings().experimentalQuota !== false) {
     void defaultQuotaEngine
       .refreshAll({ force: false, reason: 'startup' })
@@ -701,7 +708,7 @@ async function main() {
       .catch(() => undefined);
   }
 
-  void syncOfficialPricing()
+  void syncOfficialPricing({ force: hasUnresolvedModels() })
     .then((syncRes) => {
       if (syncRes.updated) {
         server.broadcast(scanAllLogs(true), 'pricing-startup');

@@ -126,10 +126,6 @@ function buildUnavailableSnapshot(
   };
 }
 
-/**
- * Pure parser for `agy -p /usage --output-format json`.
- * Keeps separate model groups as dedicated QuotaWindows without lossy aggregation.
- */
 export function parseAntigravityCliUsageJson(
   rawInput: unknown,
   opts: {
@@ -266,9 +262,6 @@ export function parseAntigravityCliUsageJson(
   };
 }
 
-/**
- * Pure parser for Antigravity CLI custom statusLine JSON piped on stdin.
- */
 export function parseAntigravityStatuslinePayload(
   rawInput: unknown,
   opts: { fetchedAtMs: number; serverNowMs?: number }
@@ -499,7 +492,6 @@ export async function fetchAntigravityLiveQuota(opts: {
   const fetchedAtMs = Date.now();
   const previousPlanLabel = opts.previous?.planLabel ?? null;
 
-  // Allow deterministic fixtures during isolated tests when BURNRATE_GEMINI_DIR is overridden
   const fixturePath = process.env.BURNRATE_AGY_USAGE_FIXTURE?.trim();
   if (fixturePath && fs.existsSync(fixturePath)) {
     try {
@@ -642,7 +634,6 @@ export async function fetchAntigravityLiveQuota(opts: {
 
   try {
     const isolated = await executeProbe(false);
-    // On POSIX systems without an OS keyring, retry once with inherited HOME if isolated HOME lacked credentials
     if (isolated.authFailed && process.platform !== 'win32') {
       const inherited = await executeProbe(true);
       return { snapshot: inherited.snapshot, rawPayloadSanitized: inherited.rawPayloadSanitized };

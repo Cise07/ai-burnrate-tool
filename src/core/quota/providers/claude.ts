@@ -151,11 +151,6 @@ function parseNumericField(raw: unknown): number | null {
   return null;
 }
 
-/**
- * Extracts percent pair with strict 0..100 vs 0..1 scale separation.
- * - `used_percentage` / `used_percent` / `usedPct` / `utilization` (in statusLine/usage JSON) are 0..100.
- * - `remaining_fraction` / `used_fraction` are strictly 0..1 (* 100).
- */
 function extractStatuslinePercentPair(
   entry: Record<string, unknown>,
   defaultScale: '0_to_100' | '0_to_1' = '0_to_100'
@@ -193,9 +188,6 @@ function extractStatuslinePercentPair(
   return { remainingPercent: null, usedPercent: null };
 }
 
-/**
- * Pure parser for Claude Code statusLine JSON piped on stdin (`rate_limits` field).
- */
 export function parseClaudeStatuslinePayload(
   rawInput: unknown,
   opts: {
@@ -286,11 +278,6 @@ export function parseClaudeStatuslinePayload(
   };
 }
 
-/**
- * Pure parser for Anthropic unified rate-limit HTTP response headers
- * (`anthropic-ratelimit-unified-5h-{utilization,reset}`, `-7d-`, `-7d_sonnet-`, `-7d_opus-`)
- * plus HTTP `date` header for exact `clockSkewMs` calculation.
- */
 export function parseClaudeRateLimitHeaders(
   headers: Record<string, string | string[] | undefined>,
   opts: {
@@ -325,7 +312,6 @@ export function parseClaudeRateLimitHeaders(
     const utilNum = parseNumericField(utilStr);
     if (utilNum === null) continue;
 
-    // Anthropic unified headers always report utilization on 0..1 fraction scale
     const { remainingPercent, usedPercent } = computePercentPair({
       usedPercent: clampNumber(utilNum, 0, 1) * 100,
     });

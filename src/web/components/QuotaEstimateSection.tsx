@@ -236,7 +236,6 @@ export function QuotaEstimateSection({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const rolloverFiredRef = useRef<Set<string>>(new Set());
 
-  // Re-anchor client clock offset whenever backend emits a fresh serverNowMs
   useEffect(() => {
     if (typeof serverNowMs === 'number' && Number.isFinite(serverNowMs)) {
       const rxNow = Date.now();
@@ -282,8 +281,6 @@ export function QuotaEstimateSection({
     [onSnapshotUpdated]
   );
 
-  // Aligned, drift-free tick: aligns to exact minute rollovers (or 1s when < 90s remaining),
-  // wakes cleanly after PC standby / background tab switch, and triggers single-flight rollover sync.
   useEffect(() => {
     let timerId: number | null = null;
     let rolloverTimerId: number | null = null;
@@ -624,7 +621,6 @@ export function QuotaEstimateSection({
           </div>
         </div>
 
-        {/* Card Footer: small rows for secondary pools (Claude & GPT on Antigravity; extra model pools on Claude/Codex) */}
         {(() => {
           const footerRows =
             effectiveCardTool === 'antigravity'
@@ -723,7 +719,6 @@ export function QuotaEstimateSection({
         })()}
       </div>
 
-      {/* Live Quota & Diagnostics Modal */}
       <dialog
         ref={dialogRef}
         {...({ closedby: 'any' } as Record<string, string>)}
@@ -784,7 +779,6 @@ export function QuotaEstimateSection({
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4">
-          {/* Provider Tabs */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex items-center rounded-xl bg-[var(--bg-subcard)] border border-[var(--border-hairline)] p-1 gap-1 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {PROVIDER_ORDER.map((p) => {
@@ -854,7 +848,6 @@ export function QuotaEstimateSection({
             </div>
           )}
 
-          {/* Windows Display: Grouped Pools for Antigravity, Flat Official Windows for Claude / Codex */}
           {modalTool === 'antigravity' && agyPools.length > 0 ? (
             <div className="space-y-3">
               {agyPools.map((pool) => (
@@ -971,7 +964,6 @@ export function QuotaEstimateSection({
             </div>
           )}
 
-          {/* Source & Freshness Metadata + Collapsible Diagnostics */}
           <div className="pt-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono text-[var(--ink-tertiary)]">
             <span>
               Source: {modalSnap.windows[0]?.source || 'none'} · Fetched{' '}

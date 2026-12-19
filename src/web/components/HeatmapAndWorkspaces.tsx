@@ -91,7 +91,6 @@ export function HeatmapAndWorkspaces({
       className="grid grid-cols-1 lg:grid-cols-3 gap-5 animate-burn-fade-up"
       style={{ animationDelay: '75ms' }}
     >
-      {/* Daily Activity Heatmap (2 cols) */}
       <div className="lg:col-span-2 glass-panel rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -190,7 +189,6 @@ export function HeatmapAndWorkspaces({
         </div>
       </div>
 
-      {/* Top Workspaces by Spend (1 col) */}
       <div className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col">
         <div className="mb-3.5">
           <h2 className="text-sm font-semibold text-[var(--ink-primary)] flex items-center gap-2">

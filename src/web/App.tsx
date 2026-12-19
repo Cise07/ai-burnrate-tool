@@ -78,6 +78,7 @@ import {
   type Currency,
   type OrchestratorBreakdown,
   type SessionModelItem,
+  type SessionSubagentItem,
   type SortDirection,
   type TimeRange,
   type ToolFilter,
@@ -213,43 +214,69 @@ function resolveDisplayRateAt(
   if (!pricing) return undefined;
   const history = pricing.history;
   if (history && history.length > 0 && refIso) {
+    const refMs = Date.parse(refIso);
     let activeSnapshot = history[0];
     for (const snap of history) {
-      if (snap.effectiveFrom <= refIso) {
+      const snapMs = Date.parse(snap.effectiveFrom);
+      const isBeforeOrAt =
+        !Number.isNaN(refMs) && !Number.isNaN(snapMs)
+          ? snapMs <= refMs
+          : snap.effectiveFrom <= refIso;
+      if (isBeforeOrAt) {
         activeSnapshot = snap;
       } else {
         break;
       }
     }
     const snapModels = activeSnapshot.models;
-    const fromSnap =
+    let fromSnap =
       (normalizedModel ? snapModels?.[normalizedModel] : undefined) ||
       Object.values(snapModels || {}).find(
         (r) => r.label === modelLabel || r.label.toLowerCase() === modelLabel.toLowerCase()
       );
+    if (!fromSnap && normalizedModel) {
+      const earliestForModel = history.find((snap) => Boolean(snap.models?.[normalizedModel]));
+      fromSnap = earliestForModel?.models?.[normalizedModel];
+    }
     if (fromSnap) return fromSnap;
   }
   return findModelRate(normalizedModel, modelLabel, pricing);
 }
 
-function getOrchestratorPhysicalFallbackKeys(normalizedModel: string | undefined): {
+function getOrchestratorPhysicalFallbackKeys(
+  normalizedModel: string | undefined,
+  pricing?: BurnrateSnapshot['pricing']
+): {
   plannerKey: string;
   plannerFallbackName: string;
   executorKey: string;
+  executorFallbackName: string;
 } {
-  const lower = (normalizedModel || '').toLowerCase();
-  if (lower.includes('neon')) {
-    return { plannerKey: 'gemini-4-neon', plannerFallbackName: 'Gemini 4 Neon', executorKey: 'gemini-4-hydrogen' };
+  const rate = normalizedModel ? pricing?.models?.[normalizedModel] : undefined;
+  const spec = rate?.composite;
+  if (spec) {
+    return {
+      plannerKey: spec.plannerKey,
+      plannerFallbackName: pricing?.models?.[spec.plannerKey]?.label || spec.plannerKey,
+      executorKey: spec.executorKey,
+      executorFallbackName: pricing?.models?.[spec.executorKey]?.label || spec.executorKey,
+    };
   }
-  if (lower.includes('argon')) {
-    return { plannerKey: 'gemini-4-argon', plannerFallbackName: 'Gemini 4 Argon', executorKey: 'gemini-4-hydrogen' };
-  }
-  return { plannerKey: 'gemini-4-carbon', plannerFallbackName: 'Gemini 4 Carbon', executorKey: 'gemini-4-hydrogen' };
+  const fallbackComposite = Object.values(pricing?.models || {}).find((m) => m.composite)?.composite;
+  const plannerKey = fallbackComposite?.plannerKey || '';
+  const executorKey = fallbackComposite?.executorKey || '';
+  return {
+    plannerKey,
+    plannerFallbackName: (plannerKey && pricing?.models?.[plannerKey]?.label) || 'Planner',
+    executorKey,
+    executorFallbackName: (executorKey && pricing?.models?.[executorKey]?.label) || 'Executor',
+  };
 }
 
 function parseModelDisplayParts(
   label: string,
-  normalizedModel?: string
+  normalizedModel?: string,
+  provider?: string
 ): { baseName: string; effort: string | null; dotColor: string } {
   const isOrchestrator = label.startsWith('Orchestrator (');
   const effortMatch = !isOrchestrator
@@ -260,9 +287,9 @@ function parseModelDisplayParts(
   const probe = (normalizedModel || label).toLowerCase();
   const dotColor = probe.includes('orchestrator')
     ? 'var(--accent-teal)'
-    : /(claude|opus|sonnet|haiku)/.test(probe)
+    : provider === 'anthropic' || probe.startsWith('claude')
       ? 'var(--tool-claude)'
-      : /(gpt|codex|o3|o4)/.test(probe)
+      : provider === 'openai' || /^(?:gpt|codex|o[3-9](?:$|[^0-9]))/.test(probe)
         ? 'var(--tool-codex)'
         : 'var(--tool-antigravity)';
   return { baseName, effort, dotColor };
@@ -966,6 +993,69 @@ export default function App() {
   }, [hasSnapshot]);
 
   useLayoutEffect(() => {
+    const innerEl = dashHeaderInnerRef.current;
+    if (!innerEl) return;
+
+    let rafId = 0;
+    let lastClientWidth = -1;
+    let lastViewportWidth = -1;
+
+    const measureHeaderLayout = (force = false) => {
+      const curWidth = innerEl.clientWidth;
+      const curViewport = window.innerWidth;
+      if (curWidth <= 0) return;
+      const isCurrentlyWide = innerEl.classList.contains('is-wide');
+      const crossedResponsiveFontStep =
+        lastViewportWidth >= 0 &&
+        ((lastViewportWidth >= 1280) !== (curViewport >= 1280) ||
+          (lastViewportWidth >= 1536) !== (curViewport >= 1536));
+
+      if (!force && !isCurrentlyWide && curWidth <= lastClientWidth && !crossedResponsiveFontStep) {
+        lastClientWidth = curWidth;
+        lastViewportWidth = curViewport;
+        return;
+      }
+
+      innerEl.classList.add('is-measuring');
+      innerEl.classList.add('is-wide');
+      const innerRect = innerEl.getBoundingClientRect();
+      const padRight = parseFloat(getComputedStyle(innerEl).paddingRight) || 0;
+      const actionsEl = innerEl.querySelector('.dash-header-actions');
+      const actionsRight = actionsEl ? actionsEl.getBoundingClientRect().right : innerRect.right - padRight;
+      const fits =
+        innerEl.scrollWidth <= innerEl.clientWidth &&
+        actionsRight <= innerRect.right - padRight + 1;
+
+      innerEl.classList.toggle('is-wide', fits);
+      lastClientWidth = innerEl.clientWidth;
+      lastViewportWidth = curViewport;
+
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        innerEl.classList.remove('is-measuring');
+      });
+    };
+
+    measureHeaderLayout(true);
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => measureHeaderLayout(false))
+        : null;
+    if (ro) ro.observe(innerEl);
+    const onResize = () => measureHeaderLayout(false);
+    window.addEventListener('resize', onResize);
+    document.fonts?.ready.then(() => measureHeaderLayout(true)).catch(() => {});
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+      innerEl.classList.remove('is-measuring');
+    };
+  }, [hasSnapshot, activePage]);
+
+  useLayoutEffect(() => {
     let rafId = 0;
     const updatePill = () => {
       cancelAnimationFrame(rafId);
@@ -1002,7 +1092,6 @@ export default function App() {
   }, [toolFilter, snapshot !== null]);
 
   useEffect(() => {
-    // Apply CLI launch flags even if user refreshes manually without query string
     fetch('/api/defaults')
       .then((res) => (res.ok ? res.json() : null))
       .then(
@@ -1043,7 +1132,6 @@ export default function App() {
       )
       .catch(() => {});
 
-    // Initial gzipped fetch (avoids duplicate 1.5MB SSE init payload + double initial render)
     fetch('/api/stats')
       .then((res) => (res.ok ? res.json() : null))
       .then((data: BurnrateSnapshot | null) => {
@@ -1053,7 +1141,6 @@ export default function App() {
       })
       .catch(() => {});
 
-    // Real-Time Server-Sent Events connection (skip redundant init payload since /api/stats fetches gzipped)
     const es = new EventSource('/api/events?skipInit=1');
 
     es.onopen = () => {
@@ -1145,7 +1232,6 @@ export default function App() {
     }
   };
 
-  // Global KPIs & charts scoped to topbar toolFilter, timeRange & selectedMonth
   const analytics = useMemo(() => {
     if (!snapshot) return null;
 
@@ -1416,7 +1502,6 @@ export default function App() {
     const promptPool = totalInputTokens + totalCacheReadTokens;
     const cacheHitRate = promptPool > 0 ? (totalCacheReadTokens / promptPool) * 100 : 0;
 
-    // Period-over-period comparison (month vs prev month; 24h/7d/30d vs previous rolling window)
     const prevBounds = getPreviousWindowBounds(timeRange, nowMs, effectiveMonthKey);
     let deltas: {
       label: string;
@@ -1460,11 +1545,19 @@ export default function App() {
       trackingStartAt,
     });
     const tableAllTimeModelCostMap = new Map<string, number>();
+    const allTimeSubagentsByChatKey = new Map<string, SessionSubagentItem[]>();
     for (const session of filterSessions(snapshot.sessions, {
       toolFilter,
       timeRange: 'all',
       trackingStartAt,
     })) {
+      const subBreakdown = getSessionSubagentBreakdown(session.turnHistory);
+      if (subBreakdown.subagents.length > 0) {
+        allTimeSubagentsByChatKey.set(
+          `${session.source}:${session.sessionId}`,
+          subBreakdown.subagents
+        );
+      }
       for (const t of session.turnHistory) {
         const displayModel = getTurnDisplayModel(t);
         tableAllTimeModelCostMap.set(
@@ -1515,6 +1608,7 @@ export default function App() {
       modelData,
       availableModels,
       tableAvailableModels,
+      allTimeSubagentsByChatKey,
       filteredSessions: activeFilteredSessions,
       totalSessionsCount: activeFilteredSessions.length,
       deletedSessions: deletedFilteredSessions,
@@ -1865,9 +1959,9 @@ export default function App() {
         {m.orchestratorRoles && (() => {
           const p = m.orchestratorRoles.planner;
           const e = m.orchestratorRoles.executor;
-          const fb = getOrchestratorPhysicalFallbackKeys(m.normalizedModel);
+          const fb = getOrchestratorPhysicalFallbackKeys(m.normalizedModel, snapshot?.pricing);
           const pModels = p.models.length > 0 ? p.models.join(', ') : fb.plannerFallbackName;
-          const eModels = e.models.length > 0 ? e.models.join(', ') : 'Gemini 4 Hydrogen';
+          const eModels = e.models.length > 0 ? e.models.join(', ') : fb.executorFallbackName;
           return (
             <div className="pt-2.5 border-t border-[var(--border-hairline)] flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-[11px] font-mono text-[var(--ink-tertiary)]">
@@ -1923,13 +2017,13 @@ export default function App() {
             </div>
 
             {m.orchestratorRoles ? (() => {
-              const fb = getOrchestratorPhysicalFallbackKeys(m.normalizedModel);
+              const fb = getOrchestratorPhysicalFallbackKeys(m.normalizedModel, snapshot?.pricing);
               const pRate =
                 m.plannerRate ||
                 resolveDisplayRateAt(fb.plannerKey, fb.plannerFallbackName, snapshot?.pricing, analytics.periodRefIso);
               const eRate =
                 m.executorRate ||
-                resolveDisplayRateAt(fb.executorKey, 'Gemini 4 Hydrogen', snapshot?.pricing, analytics.periodRefIso);
+                resolveDisplayRateAt(fb.executorKey, fb.executorFallbackName, snapshot?.pricing, analytics.periodRefIso);
               const renderRoleRateRow = (
                 roleName: string,
                 roleColorClass: string,
@@ -2118,15 +2212,11 @@ export default function App() {
       <div className="scroll-progress-bar" aria-hidden="true" />
       <AmbientBackdrop />
 
-      {/* Floating Liquid-Glass Top Navigation Bar */}
       <header className="dash-header animate-burn-header">
         <div
           ref={dashHeaderInnerRef}
-          className={`dash-header-inner max-w-7xl xl:max-w-[1440px] 2xl:max-w-[1600px] mx-auto px-3 sm:px-4 2xl:px-5 py-2 flex flex-wrap ${
-            activePage === 'context' ? 'min-[900px]:flex-nowrap' : 'min-[1160px]:flex-nowrap'
-          } items-center gap-x-2 xl:gap-x-3 gap-y-2`}
+          className="dash-header-inner max-w-7xl xl:max-w-[1440px] 2xl:max-w-[1600px] mx-auto px-3 sm:px-4 2xl:px-5 py-2 flex flex-wrap items-center gap-x-2 xl:gap-x-3 gap-y-2"
         >
-          {/* Brand & Live Status */}
           <div className="order-1 flex items-center gap-2 sm:gap-2.5 min-w-0 shrink-0 group">
             <img
               src="/logo.svg"
@@ -2199,15 +2289,7 @@ export default function App() {
             </a>
           </nav>
 
-          {/* Primary Filters: Tool, Time Range, Currency */}
-          <div
-            className={`order-4 w-full pt-1.5 border-t border-[var(--border-hairline)] flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0 ${
-              activePage === 'context'
-                ? 'min-[900px]:order-3 min-[900px]:w-auto min-[900px]:ml-auto min-[900px]:pt-0 min-[900px]:border-t-0 min-[900px]:flex-nowrap'
-                : 'min-[1160px]:order-3 min-[1160px]:w-auto min-[1160px]:ml-auto min-[1160px]:pt-0 min-[1160px]:border-t-0 min-[1160px]:flex-nowrap'
-            }`}
-          >
-            {/* Tool Filter (with smooth sliding indicator) */}
+          <div className="dash-header-filters order-4 w-full pt-1.5 border-t border-[var(--border-hairline)] flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
             <div
               ref={toolGroupRef}
               className="relative inline-flex items-center gap-0.5 rounded-lg glass-control p-1 text-[11px] xl:text-xs shrink-0 select-none max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
@@ -2236,7 +2318,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('all')}
-                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 cursor-pointer ${
+                className={`relative z-10 px-1.5 min-[360px]:px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 cursor-pointer ${
                   toolFilter === 'all'
                     ? 'text-[var(--ink-primary)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2250,7 +2332,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('antigravity')}
-                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
+                className={`relative z-10 px-1.5 min-[360px]:px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
                   toolFilter === 'antigravity'
                     ? 'text-[var(--tool-antigravity)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2265,7 +2347,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('claude')}
-                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
+                className={`relative z-10 px-1.5 min-[360px]:px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
                   toolFilter === 'claude'
                     ? 'text-[var(--tool-claude)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2280,7 +2362,7 @@ export default function App() {
                 }}
                 type="button"
                 onClick={() => selectToolFilter('codex')}
-                className={`relative z-10 px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
+                className={`relative z-10 px-1.5 min-[360px]:px-2 2xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap border border-transparent transition-colors duration-200 flex items-center gap-1.5 cursor-pointer ${
                   toolFilter === 'codex'
                     ? 'text-[var(--tool-codex)] font-semibold'
                     : 'text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
@@ -2354,14 +2436,7 @@ export default function App() {
             )}
           </div>
 
-          <div
-            className={`order-2 sm:order-3 ml-auto inline-flex items-center gap-1.5 shrink-0 ${
-              activePage === 'context'
-                ? 'min-[900px]:order-4 min-[900px]:ml-0'
-                : 'min-[1160px]:order-4 min-[1160px]:ml-0'
-            }`}
-          >
-            {/* Two-State Light / Dark Theme Toggle (CSS-branched options) */}
+          <div className="dash-header-actions order-2 sm:order-3 ml-auto inline-flex items-center gap-1.5 shrink-0">
             <button
               id="theme-toggle-btn"
               type="button"
@@ -2379,7 +2454,6 @@ export default function App() {
               </span>
             </button>
 
-            {/* Plans & Layout Settings */}
             <button
               type="button"
               onClick={() => setIsSettingsOpen(true)}
@@ -2390,7 +2464,6 @@ export default function App() {
               <SlidersHorizontal className="w-4 h-4" />
             </button>
 
-            {/* Manual Rescan */}
             <button
               type="button"
               onClick={triggerManualRescan}
@@ -2410,12 +2483,10 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
       <main
         data-page-switched={hasSwitchedPage ? 'true' : undefined}
         className="dash-main-stage flex-1 max-w-7xl xl:max-w-[1440px] 2xl:max-w-[1600px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5"
       >
-        {/* Live Event Banner if a file just updated */}
         {lastChangedFile && (
           <div
             style={{ order: -2 }}
@@ -2449,7 +2520,6 @@ export default function App() {
           />
         ) : (
           <>
-        {/* Active Per-Tool Tracking Reset Banner */}
         {activeTrackingCutoffs.length > 0 && (
           <div
             style={{ order: -1 }}
@@ -2588,7 +2658,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Month-by-Month Navigator & Plan Comparison Strip */}
         {timeRange === 'month' && (
           <div
             style={{ order: -1 }}
@@ -2712,13 +2781,11 @@ export default function App() {
           </div>
         )}
 
-        {/* 4 KPI Cards */}
         {!hiddenSections.has('kpis') && (
         <section
           className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-stretch animate-burn-fade-up"
           style={{ order: getSectionOrderIndex('kpis') }}
         >
-          {/* Card 1: Estimated API Spend & Plan Comparison */}
           <div className="glass-panel glass-interactive rounded-2xl p-5 flex flex-col">
             <div className="flex items-center justify-between gap-2 mb-3">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)] truncate">
@@ -2802,7 +2869,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Card 2: Total Tokens */}
           <div className="glass-panel glass-interactive rounded-2xl p-5 flex flex-col">
             <div className="flex items-center justify-between gap-2 mb-3">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)] truncate">
@@ -2843,7 +2909,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Card 3: Prompt Cache Savings */}
           <div className="glass-panel glass-interactive rounded-2xl p-5 flex flex-col">
             <div className="flex items-center justify-between gap-2 mb-3">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)]">
@@ -2887,7 +2952,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Card 4: Experimental Remaining Quota (fallback: classic Sessions & Projects) */}
           {userSettings.experimentalQuota !== false ? (
             <QuotaEstimateSection
               quotas={snapshot?.quotas}
@@ -2948,13 +3012,11 @@ export default function App() {
         </section>
         )}
 
-        {/* Charts Row */}
         {!hiddenSections.has('charts') && (
         <section
           className="grid grid-cols-1 lg:grid-cols-3 gap-5 animate-burn-fade-up"
           style={{ order: getSectionOrderIndex('charts'), animationDelay: '50ms' }}
         >
-          {/* Daily Burn Rate Timeline (2 cols) */}
           <div className="lg:col-span-2 glass-panel rounded-2xl p-5 flex flex-col">
             <div className="flex flex-wrap items-start justify-between gap-2 mb-4">
               <div>
@@ -3183,7 +3245,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Model Spend Breakdown (1 col) */}
           <div className="glass-panel rounded-2xl p-5 flex flex-col">
             <div className="mb-4">
               <h2 className="text-sm font-semibold text-[var(--ink-primary)] flex items-center gap-2">
@@ -3256,7 +3317,6 @@ export default function App() {
         </section>
         )}
 
-        {/* Central Widget: Total Token Usage per Model */}
         {!hiddenSections.has('modelUsage') && (
         <section
           className="glass-panel rounded-2xl overflow-hidden animate-burn-fade-up"
@@ -3337,7 +3397,6 @@ export default function App() {
         </section>
         )}
 
-        {/* Activity Heatmap & Top Workspaces */}
         {!hiddenSections.has('heatmapWorkspaces') && (
           <div style={{ order: getSectionOrderIndex('heatmapWorkspaces') }}>
             <HeatmapAndWorkspaces
@@ -3349,7 +3408,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Live Sessions / Workspaces Table */}
         {!hiddenSections.has('sessions') && (
         <section
           className="glass-panel-overflow rounded-2xl min-w-0 max-w-full animate-burn-fade-up"
@@ -3384,7 +3442,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Search, Model Filter, Sort & Export */}
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <div className="relative flex-1 min-w-[180px] sm:w-56">
                 <Search className="w-3.5 h-3.5 text-[var(--ink-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -3727,6 +3784,17 @@ export default function App() {
                                   const chatModels = getSessionModelBreakdown(chat.turnHistory);
                                   const groupedChatModels = groupChatModelsForDisplay(chatModels);
                                   const subagentSummary = getSessionSubagentBreakdown(chat.turnHistory);
+                                  const allTimeChatSubagents =
+                                    analytics.allTimeSubagentsByChatKey.get(chatKey) || [];
+                                  const activeSubIds = new Set(
+                                    subagentSummary.subagents.map((s) => s.subagentId)
+                                  );
+                                  const outOfRangeSubagents =
+                                    timeRange === 'all'
+                                      ? []
+                                      : allTimeChatSubagents.filter(
+                                          (s) => !activeSubIds.has(s.subagentId)
+                                        );
                                   const created = formatPreciseDateTime(chat.startedAt);
                                   const modified = formatPreciseDateTime(chat.lastActiveAt);
                                   const safeChatDomId = `${chat.source}-${chat.sessionId}`.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -3815,6 +3883,36 @@ export default function App() {
                                               const btwEntry = subagentSummary.subagents.find(
                                                 (s) => s.subagentName === '/btw'
                                               );
+                                              const outRegularSubs = outOfRangeSubagents.filter(
+                                                (s) => s.subagentName !== '/btw'
+                                              );
+                                              const outBtwEntry = outOfRangeSubagents.find(
+                                                (s) => s.subagentName === '/btw'
+                                              );
+                                              const outParts: string[] = [];
+                                              if (outRegularSubs.length > 0) {
+                                                outParts.push(
+                                                  `${outRegularSubs.length} ${outRegularSubs.length === 1 ? 'subagent' : 'subagents'}`
+                                                );
+                                              }
+                                              if (outBtwEntry) {
+                                                const btwCount = outBtwEntry.runs?.length || 1;
+                                                outParts.push(btwCount > 1 ? `${btwCount} /btw` : '/btw');
+                                              }
+                                              const outTooltipNames = outOfRangeSubagents
+                                                .map((s) => {
+                                                  const runTitle = s.runs?.[0]?.title;
+                                                  const label =
+                                                    s.subagentName !== '/btw' &&
+                                                    runTitle &&
+                                                    runTitle !== s.subagentName
+                                                      ? `${s.subagentName} (${runTitle})`
+                                                      : s.subagentName;
+                                                  const lastTs = s.runs?.[0]?.lastActiveAt;
+                                                  const dateStr = lastTs ? formatPreciseDateTime(lastTs).date : '';
+                                                  return dateStr && dateStr !== '—' ? `${label} · ${dateStr}` : label;
+                                                })
+                                                .join(', ');
                                               return (
                                                 <>
                                                   {regularSubs.length > 0 && (
@@ -3844,6 +3942,20 @@ export default function App() {
                                                           expandedBtwRows.has(`${chatKey}::/btw`) ? 'rotate-90' : ''
                                                         }`}
                                                       />
+                                                    </button>
+                                                  )}
+                                                  {outParts.length > 0 && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        setTimeRange('all');
+                                                      }}
+                                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent-violet-border)] hover:text-[var(--accent-violet)] text-[10px] font-mono text-[var(--ink-tertiary)] shrink-0 transition-colors cursor-pointer"
+                                                      title={`Ran outside ${periodBadgeLabel}: ${outTooltipNames}. Click to switch to ALL time.`}
+                                                    >
+                                                      <Bot className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                                                      {outParts.join(' · ')} (outside {periodBadgeLabel})
                                                     </button>
                                                   )}
                                                 </>
@@ -3884,7 +3996,6 @@ export default function App() {
                                           </div>
                                         </div>
 
-                                        {/* Models used in this chat */}
                                         {(() => {
                                           if (groupedChatModels.length === 0) {
                                             return (
@@ -3992,7 +4103,6 @@ export default function App() {
                                           );
                                         })()}
 
-                                        {/* Rolled-up subagent tools & /btw side-chats */}
                                         {subagentSummary.subagents.length > 0 && (() => {
                                           const btwSub = subagentSummary.subagents.find(
                                             (s) => s.subagentName === '/btw'
@@ -4061,6 +4171,12 @@ export default function App() {
                                                       </button>
                                                     );
                                                   }
+                                                  const runTitle =
+                                                    !isBtw &&
+                                                    sub.runs?.[0]?.title &&
+                                                    sub.runs[0].title !== sub.subagentName
+                                                      ? sub.runs[0].title
+                                                      : '';
                                                   return (
                                                     <span
                                                       key={sub.subagentId}
@@ -4069,7 +4185,7 @@ export default function App() {
                                                           ? 'bg-[var(--accent-sky-soft)] border-[var(--accent-sky-border)] text-[var(--ink-primary)]'
                                                           : 'bg-[var(--accent-violet-soft)] border-[var(--accent-violet-border)] text-[var(--ink-primary)]'
                                                       }`}
-                                                      title={`${isBtw ? 'Side-chat /btw (preserved after Esc)' : `Subagent: ${sub.subagentName} (${sub.subagentId})`} · Input: ${formatTokens(sub.inputTokens)} · Cache Read: ${formatTokens(sub.cacheReadTokens)} · Output: ${formatTokens(sub.outputTokens)} · Saved: ${formatMoney(sub.cacheSavingsUSD, currency)}${modelsTooltip ? ` · Models: ${modelsTooltip}` : ''}`}
+                                                      title={`${isBtw ? 'Side-chat /btw (preserved after Esc)' : `Subagent: ${sub.subagentName}${runTitle ? ` — ${runTitle}` : ''} (${sub.subagentId})`} · Input: ${formatTokens(sub.inputTokens)} · Cache Read: ${formatTokens(sub.cacheReadTokens)} · Output: ${formatTokens(sub.outputTokens)} · Saved: ${formatMoney(sub.cacheSavingsUSD, currency)}${modelsTooltip ? ` · Models: ${modelsTooltip}` : ''}`}
                                                     >
                                                       <span
                                                         className="h-1.5 w-1.5 rounded-full shrink-0"
@@ -4081,6 +4197,11 @@ export default function App() {
                                                       >
                                                         {sub.subagentName}
                                                       </span>
+                                                      {runTitle && (
+                                                        <span className="text-[var(--ink-primary)]">
+                                                          · {runTitle}
+                                                        </span>
+                                                      )}
                                                       {primarySubModel && (
                                                         <span className="text-[var(--ink-secondary)]">
                                                           [{primarySubModel}
@@ -4178,7 +4299,6 @@ export default function App() {
                                       >
                                         <div className="overflow-hidden min-h-0 min-w-0">
                                           <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-subcard)] p-2.5 sm:p-3.5 space-y-3 min-w-0">
-                                            {/* Card 1: Models Breakdown */}
                                             <div
                                               className={`rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] overflow-hidden min-w-0 max-w-full transition-[transform,opacity] duration-200 ease-burn-out motion-reduce:transition-none ${
                                                 isChatExpanded
@@ -4601,7 +4721,6 @@ export default function App() {
                                               </div>
                                             </div>
 
-                                            {/* Card 2: Main Chat vs Subagent Tools Consumption */}
                                             {subagentSummary.subagents.length > 0 && (
                                               <div
                                                 className={`rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] overflow-hidden min-w-0 max-w-full transition-[transform,opacity] duration-200 delay-[40ms] ease-burn-out motion-reduce:transition-none ${
@@ -4775,6 +4894,11 @@ export default function App() {
                                                                   )}
                                                                   <span className="shrink-0" title={sub.subagentId}>
                                                                     {sub.subagentName}
+                                                                    {!isBtw &&
+                                                                    sub.runs?.[0]?.title &&
+                                                                    sub.runs[0].title !== sub.subagentName
+                                                                      ? ` · ${sub.runs[0].title}`
+                                                                      : ''}
                                                                     {canExpandRuns && sub.runs!.length > 1
                                                                       ? ` (${sub.runs!.length})`
                                                                       : ''}
@@ -4889,6 +5013,45 @@ export default function App() {
                                                 </div>
                                               </div>
                                             )}
+                                            {subagentSummary.subagents.length === 0 &&
+                                              outOfRangeSubagents.length > 0 && (
+                                                <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                                                  <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-[var(--ink-secondary)]">
+                                                    <Bot className="w-3.5 h-3.5 text-[var(--accent-violet)] shrink-0" />
+                                                    <span>
+                                                      Subagents in this chat ran outside{' '}
+                                                      <strong className="text-[var(--ink-primary)]">
+                                                        {periodBadgeLabel}
+                                                      </strong>
+                                                      :
+                                                    </span>
+                                                    <span className="text-[var(--ink-tertiary)] truncate">
+                                                      {outOfRangeSubagents
+                                                        .map((s) => {
+                                                          const runTitle = s.runs?.[0]?.title;
+                                                          const count = s.runs?.length || 1;
+                                                          if (s.subagentName === '/btw') {
+                                                            return count > 1 ? `/btw (${count})` : '/btw';
+                                                          }
+                                                          return runTitle && runTitle !== s.subagentName
+                                                            ? `${s.subagentName} · ${runTitle}`
+                                                            : s.subagentName;
+                                                        })
+                                                        .join(', ')}
+                                                    </span>
+                                                  </div>
+                                                  <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      setTimeRange('all');
+                                                    }}
+                                                    className="px-2 py-0.5 rounded-md bg-[var(--accent-violet-soft)] hover:brightness-110 border border-[var(--accent-violet-border)] text-[10.5px] text-[var(--accent-violet)] font-medium shrink-0 cursor-pointer transition-all"
+                                                  >
+                                                    View in ALL
+                                                  </button>
+                                                </div>
+                                              )}
                                           </div>
                                         </div>
                                       </div>
@@ -4967,7 +5130,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Deleted Chats Popup Modal */}
       <DeletedChatsModal
         isOpen={isDeletedModalOpen}
         onClose={() => setIsDeletedModalOpen(false)}
@@ -4991,7 +5153,6 @@ export default function App() {
         isRestoringLegacy={isRestoringLegacy}
       />
 
-      {/* Subscription Plans, Layout & Settings Modal */}
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}

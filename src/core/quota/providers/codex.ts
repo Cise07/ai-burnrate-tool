@@ -79,7 +79,6 @@ function parseCodexWindowEntry(
 
   const meta = classifyCodexWindowMeta(slot, windowMinutes);
 
-  // Absolute resets_at wins; relative resets_in_seconds must anchor strictly to eventTimestampMs
   const explicitResetMs = normalizeEpochMs(obj.resets_at ?? obj.resetsAt ?? obj.reset_at);
   const relativeResetMs =
     explicitResetMs === null && usedPercent !== null && usedPercent > 0
@@ -133,10 +132,6 @@ function isPrimaryCodexLimitId(limitId: unknown): boolean {
   return norm === 'codex' || norm === 'premium';
 }
 
-/**
- * Pure parser for a single Codex CLI rate_limits payload (from rollout JSONL `event_msg` / `RateLimitsUpdated`).
- * Preserves `primary` and `secondary` as separate QuotaWindows without merging.
- */
 export function parseCodexRateLimitsEvent(
   rawEventOrLimits: unknown,
   opts: {
@@ -180,7 +175,6 @@ export function parseCodexRateLimitsEvent(
   const windows = [primary, secondary].filter((w): w is QuotaWindow => w !== null);
   if (windows.length === 0) return null;
 
-  // Present longer window above shorter window in UI while keeping exact IDs (`codex:primary`, `codex:secondary`)
   windows.sort((a, b) => {
     const durA = a.windowDurationMs ?? (a.kind === 'secondary' ? SEVEN_DAY_MS : ONE_DAY_MS);
     const durB = b.windowDurationMs ?? (b.kind === 'secondary' ? SEVEN_DAY_MS : ONE_DAY_MS);
@@ -280,10 +274,6 @@ function collectCodexJsonlFiles(dirPath: string, out: string[] = []): string[] {
   return out;
 }
 
-/**
- * Scans Codex session logs and picks the freshest valid non-null `rate_limits` event
- * by comparing numeric UTC event timestamps across all recent sessions (not mtime or string ordering).
- */
 export function scanLatestCodexQuota(codexDir: string, serverNowMs = Date.now()): CodexScanResult {
   const dirs = [
     path.join(codexDir, 'sessions'),
@@ -293,8 +283,6 @@ export function scanLatestCodexQuota(codexDir: string, serverNowMs = Date.now())
   for (const d of dirs) collectCodexJsonlFiles(d, files);
   if (files.length === 0) return { snapshot: null, rawPayloadSanitized: null };
 
-  // Sort candidates by file mtime descending as an I/O budget optimization only for huge archives,
-  // reading full contents for at least the 50 most recently modified files so out-of-order events are always seen
   const statList: Array<{ file: string; mtimeMs: number }> = [];
   for (const file of files) {
     try {

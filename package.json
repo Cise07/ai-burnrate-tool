@@ -23,7 +23,7 @@
     "build:web": "vite build --config src/web/vite.config.ts",
     "build:cli": "npm run clean:cli && tsc -p config/tsconfig.cli.json",
     "build": "npm run build:web && npm run build:cli",
-    "test": "npm run build:cli && node --test tests/quota/*.test.mjs tests/security/*.test.mjs",
+    "test": "npm run build:cli && node --test tests/core/*.test.mjs tests/quota/*.test.mjs tests/security/*.test.mjs",
     "postinstall": "node scripts/postinstall.mjs",
     "setup": "npm install && npm run build && npm install -g .",
     "remove": "npm uninstall -g ai-burnrate-tool",

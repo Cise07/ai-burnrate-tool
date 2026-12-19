@@ -60,6 +60,13 @@ export interface LongContextTier {
   cacheWrite: number;
 }
 
+export interface CompositeModelSpec {
+  plannerKey: string;
+  executorKey: string;
+  plannerShare: number;
+  executorShare: number;
+}
+
 export interface ModelRate {
   label: string;
   provider: 'anthropic' | 'google' | string;
@@ -77,6 +84,9 @@ export interface ModelRate {
   standardCacheRead?: number;
   standardCacheWrite?: number;
   standardLongContext?: LongContextTier;
+  contextWindow?: number;
+  aliases?: string[];
+  composite?: CompositeModelSpec;
 }
 
 export interface RateSnapshot {
@@ -92,6 +102,7 @@ export interface PricingConfig {
   lastSyncCheckedAt?: string;
   litellmEtag?: string;
   repoPricingEtag?: string;
+  openRouterEtag?: string;
   subscriptions: {
     claude_max: { name: string; monthlyUSD: number };
     antigravity_pro: { name: string; monthlyUSD: number };

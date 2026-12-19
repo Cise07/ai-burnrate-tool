@@ -137,37 +137,33 @@ export function getTurnContextTokens(turn: UsageTurn): number {
 export function getModelContextWindow(
   normalizedModel: string,
   rawModel: string,
-  observedPeakTokens = 0
+  observedPeakTokens = 0,
+  pricing?: PricingConfig
 ): number {
   const norm = (normalizedModel || '').toLowerCase();
   const raw = (rawModel || '').toLowerCase();
+  const rate = pricing?.models?.[normalizedModel];
 
   let baseWindow = 200_000;
+  const configuredWindow = rate?.contextWindow;
 
-  if (/(?:\[1m\]|\b1m\b|-1m\b)/i.test(raw) || /(?:\[1m\]|-1m\b)/i.test(norm)) {
+  if (typeof configuredWindow === 'number' && Number.isFinite(configuredWindow) && configuredWindow >= 4_096) {
+    baseWindow = configuredWindow;
+  } else if (/(?:\[1m\]|\b1m\b|-1m\b)/i.test(raw) || /(?:\[1m\]|-1m\b)/i.test(norm)) {
     baseWindow = 1_000_000;
-  } else if (norm.includes('gemini') || norm.includes('orchestrator')) {
+  } else if (rate?.provider === 'google' || norm.includes('gemini') || norm.includes('orchestrator')) {
     baseWindow = 1_000_000;
-  } else if (/^claude-(?:opus|sonnet|haiku)-5(?:[.-]|$)/.test(norm)) {
-    baseWindow = 1_000_000;
-  } else if (norm.includes('claude')) {
+  } else if (rate?.provider === 'anthropic' || norm.startsWith('claude')) {
     baseWindow = observedPeakTokens > 200_000 ? 1_000_000 : 200_000;
-  } else if (/^gpt-5(?:\.4)?-(?:mini|nano)/.test(norm)) {
+  } else if (rate?.provider === 'openai' || norm.startsWith('gpt')) {
     baseWindow = observedPeakTokens > 400_000 ? 1_000_000 : 400_000;
-  } else if (/^gpt-(?:6|5\.6|5\.5|5\.4|4\.1)/.test(norm)) {
-    baseWindow = 1_000_000;
-  } else if (/^gpt-5/.test(norm)) {
-    baseWindow = observedPeakTokens > 400_000 ? 1_000_000 : 400_000;
-  } else if (norm.includes('gpt-oss-120b')) {
-    baseWindow = observedPeakTokens > 128_000 ? 200_000 : 128_000;
-  } else if (/^o[34](?:-|$)/.test(norm)) {
-    baseWindow = 200_000;
   }
 
   if (observedPeakTokens > baseWindow) {
     if (observedPeakTokens <= 400_000) return 400_000;
     if (observedPeakTokens <= 1_000_000) return 1_000_000;
-    return 2_000_000;
+    if (observedPeakTokens <= 2_000_000) return 2_000_000;
+    return Math.ceil(observedPeakTokens / 1_000_000) * 1_000_000;
   }
 
   return baseWindow;
@@ -187,27 +183,48 @@ function downsampleContextHistory(
   maxPoints = 48
 ): ContextHistoryPoint[] {
   if (points.length <= maxPoints) return points;
+  const cap = Math.max(3, maxPoints);
 
-  const pinned = new Set<number>([0, points.length - 1]);
+  const core = new Set<number>([0, points.length - 1]);
   let peakIdx = 0;
+  const compactionIndices: number[] = [];
   for (let i = 0; i < points.length; i++) {
     if (points[i].contextTokens > points[peakIdx].contextTokens) {
       peakIdx = i;
     }
     if (points[i].compacted) {
-      pinned.add(i);
-      if (i > 0) pinned.add(i - 1);
+      compactionIndices.push(i);
     }
   }
-  pinned.add(peakIdx);
+  core.add(peakIdx);
 
-  if (pinned.size >= maxPoints) {
+  const pinned = new Set<number>(core);
+  const availableForCompactions = Math.max(0, cap - core.size);
+  if (compactionIndices.length > 0 && availableForCompactions > 0) {
+    const selectedCompactions =
+      compactionIndices.length * 2 <= availableForCompactions
+        ? compactionIndices
+        : compactionIndices.length <= availableForCompactions
+          ? compactionIndices
+          : compactionIndices.slice(-availableForCompactions);
+
+    const includePreTurn = selectedCompactions.length * 2 <= availableForCompactions;
+    for (const idx of selectedCompactions) {
+      if (pinned.size < cap) pinned.add(idx);
+      if (includePreTurn && idx > 0 && pinned.size < cap) {
+        pinned.add(idx - 1);
+      }
+    }
+  }
+
+  if (pinned.size >= cap) {
     return Array.from(pinned)
       .sort((a, b) => a - b)
+      .slice(0, cap)
       .map((idx) => points[idx]);
   }
 
-  const remaining = maxPoints - pinned.size;
+  const remaining = cap - pinned.size;
   const stride = (points.length - 1) / Math.max(1, remaining + 1);
   for (let k = 1; k <= remaining; k++) {
     pinned.add(Math.min(points.length - 1, Math.round(k * stride)));
@@ -218,7 +235,26 @@ function downsampleContextHistory(
     .map((idx) => points[idx]);
 }
 
-function buildSubagentContextItems(turns: UsageTurn[]): SubagentContextItem[] {
+function sortTurnsChronologicallyIfNeeded(turns: UsageTurn[]): UsageTurn[] {
+  if (turns.length <= 1) return turns;
+  let prevMs = toTimestampMs(turns[0].timestamp);
+  for (let i = 1; i < turns.length; i++) {
+    const curMs = toTimestampMs(turns[i].timestamp);
+    if (curMs < prevMs) {
+      return turns
+        .map((turn, index) => ({ turn, index, ms: toTimestampMs(turn.timestamp) }))
+        .sort((a, b) => a.ms - b.ms || a.index - b.index)
+        .map((item) => item.turn);
+    }
+    prevMs = curMs;
+  }
+  return turns;
+}
+
+function buildSubagentContextItems(
+  turns: UsageTurn[],
+  pricing?: PricingConfig
+): SubagentContextItem[] {
   const bySubagent = new Map<string, UsageTurn[]>();
   for (const t of turns) {
     if (!t.subagentId) continue;
@@ -228,7 +264,8 @@ function buildSubagentContextItems(turns: UsageTurn[]): SubagentContextItem[] {
   }
 
   const items: SubagentContextItem[] = [];
-  for (const [subagentId, subTurns] of bySubagent.entries()) {
+  for (const [subagentId, rawSubTurns] of bySubagent.entries()) {
+    const subTurns = sortTurnsChronologicallyIfNeeded(rawSubTurns);
     let peak = 0;
     let lastTurn = subTurns[0];
     let subagentName = '';
@@ -246,7 +283,8 @@ function buildSubagentContextItems(turns: UsageTurn[]): SubagentContextItem[] {
     const contextWindowTokens = getModelContextWindow(
       lastTurn.normalizedModel,
       lastTurn.model,
-      peak
+      peak,
+      pricing
     );
     const fillPct = contextWindowTokens > 0 ? (currentContextTokens / contextWindowTokens) * 100 : 0;
 
@@ -276,8 +314,15 @@ export function buildChatContextItem(
   pricing?: PricingConfig
 ): ChatContextItem {
   const mainTurns = session.turnHistory.filter((t) => !t.subagentId);
-  const effectiveTurns = mainTurns.length > 0 ? mainTurns : session.turnHistory;
-  const subagents = buildSubagentContextItems(session.turnHistory);
+  const subagents = buildSubagentContextItems(session.turnHistory, pricing);
+  const primarySubagentId = mainTurns.length === 0 ? subagents[0]?.subagentId : undefined;
+  const rawEffectiveTurns =
+    mainTurns.length > 0
+      ? mainTurns
+      : primarySubagentId
+        ? session.turnHistory.filter((t) => t.subagentId === primarySubagentId)
+        : [];
+  const effectiveTurns = sortTurnsChronologicallyIfNeeded(rawEffectiveTurns);
 
   const rawHistory: ContextHistoryPoint[] = [];
   const compactionEvents: CompactionEvent[] = [];
@@ -303,6 +348,7 @@ export function buildChatContextItem(
 
     if (
       prevAnchorCtx >= 40_000 &&
+      contextTokens >= 5_000 &&
       contextTokens < prevAnchorCtx * 0.72 &&
       prevAnchorCtx - contextTokens >= 20_000
     ) {
@@ -363,7 +409,8 @@ export function buildChatContextItem(
   const contextWindowTokens = getModelContextWindow(
     normalizedModel,
     activeModel,
-    Math.max(peakContextTokens, currentContextTokens)
+    Math.max(peakContextTokens, currentContextTokens),
+    pricing
   );
   const remainingContextTokens = Math.max(0, contextWindowTokens - currentContextTokens);
   const fillPct = contextWindowTokens > 0 ? (currentContextTokens / contextWindowTokens) * 100 : 0;
@@ -422,7 +469,7 @@ export function buildWorkspaceContextGroups(chats: ChatContextItem[]): Workspace
       (a, b) =>
         b.currentContextTokens - a.currentContextTokens ||
         b.fillPct - a.fillPct ||
-        (b.lastActiveAt || '').localeCompare(a.lastActiveAt || '')
+        toTimestampMs(b.lastActiveAt) - toTimestampMs(a.lastActiveAt)
     );
 
     const sourceSet = new Set<ToolSource>();
@@ -435,6 +482,7 @@ export function buildWorkspaceContextGroups(chats: ChatContextItem[]): Workspace
     let totalCompactions = 0;
     const workspaceCompactions: CompactionEvent[] = [];
     let lastActiveAt = '';
+    let lastActiveMs = 0;
 
     for (const c of sortedChats) {
       sourceSet.add(c.source);
@@ -450,7 +498,9 @@ export function buildWorkspaceContextGroups(chats: ChatContextItem[]): Workspace
         fillSum += c.fillPct;
       }
       if (c.fillPct > maxFillPct) maxFillPct = c.fillPct;
-      if (c.lastActiveAt && (!lastActiveAt || c.lastActiveAt > lastActiveAt)) {
+      const chatActiveMs = toTimestampMs(c.lastActiveAt);
+      if (c.lastActiveAt && (chatActiveMs > lastActiveMs || !lastActiveAt)) {
+        lastActiveMs = chatActiveMs;
         lastActiveAt = c.lastActiveAt;
       }
     }

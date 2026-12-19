@@ -201,7 +201,6 @@ function isTrustedApiPostRequest(req: http.IncomingMessage, localOnly: boolean):
     return isAllowedOriginHeader(origin, localOnly);
   }
 
-  // Reject header-less cross-site POSTs unless explicitly marked by our client or same-origin Fetch metadata
   return req.headers['x-burnrate-client'] === '1' || secFetchSite === 'same-origin';
 }
 
@@ -410,7 +409,6 @@ export function createAuthRateLimiter(options: {
         globalFailures = 0;
       }
 
-      // Reclaim expired entries first; never evict an actively locked attacker IP
       for (const [key, value] of failedByIp.entries()) {
         if (value.blockedUntil > 0 && value.blockedUntil <= now) {
           failedByIp.delete(key);

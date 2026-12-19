@@ -3,7 +3,6 @@ import { fileURLToPath } from 'node:url';
 
 const webDir = path.dirname(fileURLToPath(import.meta.url)).replace(/\\/g, '/');
 
-/** @type {import('tailwindcss').Config} */
 export default {
   content: [
     `${webDir}/index.html`,

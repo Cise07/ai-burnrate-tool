@@ -6,9 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { getHooksStatus } from './hooks.js';
 import {
   calculateTurnCost,
+  getDefaultModelForSource,
+  getOrchestratorExecutorKeys,
   inferOrchestratorFromPlannerModel,
   loadPricing,
   parseOrchestratorSettingModel,
+  resolveModelKey,
   type OrchestratorDescriptor,
 } from './pricing.js';
 import {
@@ -247,8 +250,58 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
         try {
           db?.close?.();
         } catch {
-          // ignore close error
         }
+      }
+    }
+
+    const brainDir = path.join(appRoot, 'brain');
+    if (fs.existsSync(brainDir)) {
+      try {
+        const brainEntries = fs.readdirSync(brainDir, { withFileTypes: true });
+        for (const entry of brainEntries) {
+          if (!entry.isDirectory()) continue;
+          const parentId = entry.name;
+          const subagentsDir = path.join(brainDir, parentId, '.system_generated', 'subagents');
+          if (!fs.existsSync(subagentsDir)) continue;
+          let subFiles: fs.Dirent[];
+          try {
+            subFiles = fs.readdirSync(subagentsDir, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+          for (const subFile of subFiles) {
+            if (!subFile.isFile() || !subFile.name.endsWith('.json')) continue;
+            try {
+              const raw = fs.readFileSync(path.join(subagentsDir, subFile.name), 'utf-8');
+              const parsed = JSON.parse(raw) as {
+                conversationId?: string;
+                subagentDescriptor?: { typeName?: string; role?: string };
+                workspaceUris?: string[];
+              };
+              const childId =
+                (typeof parsed.conversationId === 'string' && parsed.conversationId.trim()) ||
+                subFile.name.slice(0, -5);
+              if (!childId || childId === parentId) continue;
+              if (!parentIds.has(childId)) {
+                parentIds.set(childId, parentId);
+              }
+              const typeName = parsed.subagentDescriptor?.typeName?.trim() || '';
+              if (typeName && !agentNames.has(childId)) {
+                agentNames.set(childId, typeName);
+              }
+              const role = parsed.subagentDescriptor?.role?.trim() || '';
+              if (role && !titles.has(childId)) {
+                titles.set(childId, role);
+              }
+              if (!workspaces.has(childId) && Array.isArray(parsed.workspaceUris) && parsed.workspaceUris.length > 0) {
+                const wsPath = parseFirstWorkspaceUri(JSON.stringify(parsed.workspaceUris));
+                if (wsPath) workspaces.set(childId, wsPath);
+              }
+            } catch {
+            }
+          }
+        }
+      } catch {
       }
     }
 
@@ -376,7 +429,6 @@ function collectLegacyDeletedSessions(
 ): SessionStats[] {
   const recovered = new Map<string, SessionStats>();
 
-  // 1. Stale Antigravity summary DB rows whose conversation file & brain logs were deleted before tracking
   for (const [id, rec] of antigravityMeta.staleSummaries.entries()) {
     const key = getSessionKey('antigravity', id);
     if (
@@ -415,7 +467,6 @@ function collectLegacyDeletedSessions(
     });
   }
 
-  // 2. Previously deleted Antigravity CLI chats recorded in antigravity-cli/history.jsonl
   const MAX_HISTORY_BYTES = 25 * 1024 * 1024;
   const agyHistoryPath = path.join(geminiDir, 'antigravity-cli', 'history.jsonl');
   if (fs.existsSync(agyHistoryPath)) {
@@ -492,7 +543,6 @@ function collectLegacyDeletedSessions(
     }
   }
 
-  // 3. Previously deleted Claude Code chats recorded in ~/.claude/history.jsonl
   const claudeHistoryPath = path.join(claudeDir, 'history.jsonl');
   if (fs.existsSync(claudeHistoryPath)) {
     try {
@@ -814,7 +864,6 @@ function shouldSkipJsonlFile(filePath: string, source: ToolSource): boolean {
   if (source === 'antigravity') {
     if (base === 'history.jsonl') return true;
     if (base === 'transcript_full.jsonl') {
-      // Allow fallback to transcript_full.jsonl only if sibling transcript.jsonl is missing
       const siblingCompact = path.join(path.dirname(filePath), 'transcript.jsonl');
       if (fs.existsSync(siblingCompact)) return true;
     }
@@ -989,8 +1038,15 @@ function getAntigravityToolCallName(tc: any): string {
   );
 }
 
-function isAntigravityExecutorModel(rawModel: string | undefined | null): boolean {
-  return Boolean(rawModel && /\bhydrogen\b/i.test(rawModel));
+function isAntigravityExecutorModel(
+  rawModel: string | undefined | null,
+  pricing: PricingConfig = loadPricing()
+): boolean {
+  if (!rawModel) return false;
+  const executorKeys = getOrchestratorExecutorKeys(pricing);
+  if (executorKeys.size === 0) return false;
+  const resolved = resolveModelKey(rawModel, 'antigravity', pricing);
+  return executorKeys.has(resolved);
 }
 
 function doesAntigravityToolCallMutateWorkspace(tc: any): boolean {
@@ -1072,8 +1128,8 @@ function parseAntigravityFile(
     const segTurns = segmentTurnIndices.map((idx) => turnHistory[idx]).filter(Boolean);
     let plannerDesc: OrchestratorDescriptor | null = null;
     for (const t of segTurns) {
-      if (!isAntigravityExecutorModel(t.model)) {
-        const candidate = inferOrchestratorFromPlannerModel(t.model);
+      if (!isAntigravityExecutorModel(t.model, pricing)) {
+        const candidate = inferOrchestratorFromPlannerModel(t.model, pricing);
         if (candidate) {
           plannerDesc = candidate;
           break;
@@ -1081,7 +1137,7 @@ function parseAntigravityFile(
       }
     }
 
-    const hasHydrogenExecutor = segTurns.some((t) => isAntigravityExecutorModel(t.model));
+    const hasHydrogenExecutor = segTurns.some((t) => isAntigravityExecutorModel(t.model, pricing));
     const hasDistinctPostPlanExecutor =
       segmentSawPlanSignal &&
       plannerDesc !== null &&
@@ -1090,7 +1146,7 @@ function parseAntigravityFile(
     if (plannerDesc && (hasHydrogenExecutor || hasDistinctPostPlanExecutor)) {
       for (const t of segTurns) {
         const isExec =
-          isAntigravityExecutorModel(t.model) ||
+          isAntigravityExecutorModel(t.model, pricing) ||
           t.normalizedModel !== plannerDesc.plannerModelKey;
         t.orchestratorModel = plannerDesc.key;
         t.orchestratorLabel = plannerDesc.label;
@@ -1099,8 +1155,8 @@ function parseAntigravityFile(
     } else if (explicitSettingOrch) {
       const allMatchPlanner = segTurns.every(
         (t) =>
-          !isAntigravityExecutorModel(t.model) &&
-          inferOrchestratorFromPlannerModel(t.model)?.plannerFamily ===
+          !isAntigravityExecutorModel(t.model, pricing) &&
+          inferOrchestratorFromPlannerModel(t.model, pricing)?.plannerFamily ===
             explicitSettingOrch!.plannerFamily
       );
       if (allMatchPlanner && !segmentPlannerEditedWorkspace) {
@@ -1135,7 +1191,6 @@ function parseAntigravityFile(
       }
     }
 
-    // Fast-skip large GENERIC tool-output blobs without JSON.parse when workspace is known and no model fields appear
     if (
       workspace &&
       line.charCodeAt(line.length - 1) === 0x7d &&
@@ -1520,7 +1575,7 @@ function parseClaudeFile(filePath: string, stat: fs.Stats, pricing: PricingConfi
     const rawModel: string =
       (typeof msg.model === 'string' && msg.model !== 'auto' ? msg.model : null) ||
       (typeof obj.requestedModel === 'string' && obj.requestedModel !== 'auto' ? obj.requestedModel : null) ||
-      (typeof msg.model === 'string' ? msg.model : 'claude-sonnet-4');
+      (typeof msg.model === 'string' ? msg.model : getDefaultModelForSource('claude', pricing));
 
     const usage = msg.usage || obj.usage;
     let inputTokens = 0;
@@ -1705,13 +1760,12 @@ function parseCodexFile(
 ): { session: SessionStats | null; relation: CodexThreadRelation | null } {
   let sessionId = path.basename(filePath, '.jsonl');
   let workspace = 'Global / CLI';
-  let currentModel = pricing.defaults?.codex || 'gpt-6.2-sol';
+  let currentModel = getDefaultModelForSource('codex', pricing);
   let currentEffort = '';
   let firstUserTitle = '';
   let startedAt = '';
   let lastActiveAt = '';
 
-  // Primary SessionMeta lineage fields (first session_meta in file is canonical; later ones may be copied from parent)
   let seenPrimarySessionMeta = false;
   let forkedFromId = '';
   let parentThreadId = '';
@@ -1839,7 +1893,6 @@ function parseCodexFile(
         rawUserText.startsWith('Side conversation boundary.') ||
         rawUserText.startsWith('Everything before this boundary is inherited history')
       ) {
-        // Everything before the side conversation boundary is inherited parent history — reset so we never double-count parent turns or leak parent titles
         isSideChat = true;
         firstUserTitle = '';
         turnHistory.length = 0;
@@ -2445,7 +2498,6 @@ export function syncSingleTranscriptToLedger(hookPayload?: Record<string, any> |
     }
   }
 
-  // Fallback: full lightweight reconciliation updates all current sessions in ledger
   scanAllLogs(false);
   return true;
 }
@@ -2588,7 +2640,7 @@ function matchBtwParent(
   );
 
   let bestEntry: BtwHistoryEntry | null = null;
-  let bestScore = Infinity; // Lower is better; title matches get priority over timestamp-only fallback
+  let bestScore = Infinity;
 
   for (const entry of btwEntries) {
     if (entry.source !== session.source) continue;
@@ -2598,7 +2650,7 @@ function matchBtwParent(
     const diffMs = Math.abs(deltaMs);
     if (diffMs > 180_000) continue;
 
-    let matchTier = 0; // 1 = title match, 2 = tight timestamp+workspace fallback
+    let matchTier = 0;
     if (!hasUuidTitle && entry.promptTitleNorm.length >= 4 && sessTitleNorm.length >= 4) {
       if (
         sessTitleNorm === entry.promptTitleNorm ||
@@ -2689,7 +2741,6 @@ function mergeSessionsAndSubagents(
   const subagentBuckets = new Map<string, UsageTurn[]>();
   const mergedSubagentKeys = new Set<string>();
 
-  // Separate root sessions from child/subagent & /btw sessions
   const pendingChildren: Array<{
     parentKey: string;
     session: SessionStats;
@@ -2702,7 +2753,6 @@ function mergeSessionsAndSubagents(
   for (const s of rawSessions) {
     const key = getSessionKey(s.source, s.sessionId);
 
-    // 1. Antigravity subagent detected via conversation_summaries.parent_conversation_id / conversation_parents
     if (s.source === 'antigravity') {
       const rootParentId = resolveRootParentId(s.sessionId, antigravityMeta.parentIds);
       if (rootParentId) {
@@ -2721,7 +2771,6 @@ function mergeSessionsAndSubagents(
       }
     }
 
-    // 1b. Codex /btw (/side) forked side-chats & multi-agent subagents detected via SessionMeta lineage
     if (s.source === 'codex' && codexMeta) {
       const rootParentId = resolveRootParentId(s.sessionId, codexMeta.parentIds);
       if (rootParentId) {
@@ -2741,7 +2790,6 @@ function mergeSessionsAndSubagents(
       }
     }
 
-    // 2. Ephemeral /btw side-chat detected via history.jsonl (`/btw <prompt>` or Codex `/side`)
     const btwParent = matchBtwParent(s, btwEntries, antigravityMeta, codexMeta);
     if (btwParent) {
       pendingChildren.push({
@@ -2755,7 +2803,6 @@ function mergeSessionsAndSubagents(
       continue;
     }
 
-    // 3. Claude subagent file (already carries parent sessionId and turns tagged with subagentId)
     const isClaudeSubagentFile =
       s.source === 'claude' &&
       s.turnHistory.length > 0 &&
@@ -2774,7 +2821,6 @@ function mergeSessionsAndSubagents(
     }
   }
 
-  // Attach subagents & /btw side-chats to their parent session when parent exists; otherwise give clean readable title
   for (const child of pendingChildren) {
     const parent = byKey.get(child.parentKey);
     if (parent) {
@@ -2797,7 +2843,6 @@ function mergeSessionsAndSubagents(
         mergedSubagentKeys.add(childKey);
         continue;
       }
-      // Standalone subagent or /btw whose parent has no turns yet: preserve project workspace & readable title
       const hasUuidTitle =
         !child.session.sessionTitle || child.session.sessionTitle === child.session.sessionId;
       const resolvedWs =
@@ -2813,7 +2858,6 @@ function mergeSessionsAndSubagents(
     }
   }
 
-  // Re-summarize any parent sessions that absorbed subagent turns
   const merged: SessionStats[] = [];
   for (const [key, base] of byKey.entries()) {
     const extraTurns = subagentBuckets.get(key);
@@ -2977,7 +3021,6 @@ export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
   const codexLiveFiles = collectJsonlFiles(codexLiveDir, 'codex');
   const codexArchivedFiles = collectJsonlFiles(codexArchivedDir, 'codex');
 
-  // Purge stale entries from fileCache for files deleted from disk
   const seenFiles = new Set<string>([
     ...geminiFiles,
     ...claudeFiles,
@@ -3030,7 +3073,6 @@ export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
     }
   }
 
-  // Enrich active Antigravity forks with forkedFromId & synthesize 0-turn forks / explicitly initialized chats (excluding untouched CLI startup stubs)
   for (const [id, convFilePath] of antigravityMeta.activeConversationFiles.entries()) {
     if (antigravityMeta.parentIds.has(id)) continue;
     let stat: fs.Stats;
@@ -3050,7 +3092,6 @@ export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
 
     const summaryStepCount = antigravityMeta.stepCounts.get(id) ?? 0;
     const explicitTitle = antigravityMeta.titles.get(id) || '';
-    // Skip untouched CLI startup stubs (0 steps, empty title, not a fork)
     if (!convInfo.forkedFromId && summaryStepCount <= 0 && !explicitTitle) {
       continue;
     }

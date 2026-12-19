@@ -16,7 +16,6 @@ function stableQuotasFingerprint(quotas: BurnrateSnapshot['quotas']): string {
   const normalized: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(quotas)) {
     if (!v) continue;
-    // Exclude volatile timestamps so placeholder/unchanged snapshots never trigger spurious SSE updates
     const {
       serverNowMs: _ignoreNow,
       fetchedAtMs: _ignoreFetched,
@@ -172,7 +171,6 @@ export function startLogWatcher(
     if (!isRelevantWatchEvent(filePath, eventType)) return;
 
     const norm = filePath.replace(/\\/g, '/').toLowerCase();
-    // Only real session transcript writes count as AI activity (ignore history.jsonl & SQLite WAL churn from agy itself)
     if (eventType === 'add' || eventType === 'change') {
       const changedTool = detectChangedProvider(filePath);
       if (changedTool === 'antigravity' && norm.endsWith('/transcript.jsonl')) {
@@ -206,7 +204,6 @@ export function startLogWatcher(
   watcher.on('unlink', triggerUpdate('unlink'));
   watcher.on('unlinkDir', triggerUpdate('unlinkDir'));
 
-  // Lightweight periodic safety net for Windows fs.watch missed directory/DB deletion events
   const reconcileInterval = setInterval(() => {
     runScanAndNotify('sync', true);
   }, 15000);

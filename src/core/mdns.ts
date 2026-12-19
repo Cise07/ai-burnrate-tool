@@ -96,7 +96,6 @@ function parseQuestions(msg: Buffer): { id: number; flags: number; questions: Pa
   if (msg.length < 12) return null;
   const id = msg.readUInt16BE(0);
   const flags = msg.readUInt16BE(2);
-  // Ignore DNS responses (QR = 1)
   if ((flags & 0x8000) !== 0) return null;
 
   const qdcount = msg.readUInt16BE(4);
@@ -211,7 +210,6 @@ export async function startMdnsResponder(
     return null;
   }
 
-  // NSEC RDATA declaring only Type 1 (A) exists for this hostname (window 0, len 1, bit 1 = 0x40)
   const nsecRdata = Buffer.concat([encodedName, Buffer.from([0x00, 0x01, 0x40])]);
 
   const buildStandardAResponse = (ttl: number) =>
@@ -321,7 +319,6 @@ export async function startMdnsResponder(
     const wantsAaaa = matching.some((q) => q.qtype === TYPE_AAAA);
     if (!wantsA && !wantsAaaa) return;
 
-    // Legacy one-shot unicast query from non-5353 port (RFC 6762 §6.7)
     if (rinfo.port !== MDNS_PORT) {
       const targetQ = matching.find((q) => q.qtype === TYPE_A || q.qtype === TYPE_ANY) ?? matching[0];
       const answers =
@@ -349,7 +346,6 @@ export async function startMdnsResponder(
     void safeSend(packet, MDNS_PORT, MDNS_ADDR);
   });
 
-  // Proactive unsolicited announcement (RFC 6762 §8.3)
   const announcePacket = buildStandardAResponse(DEFAULT_TTL);
   void safeSend(announcePacket, MDNS_PORT, MDNS_ADDR);
   reannounceTimer = setTimeout(() => {
@@ -366,7 +362,6 @@ export async function startMdnsResponder(
         clearTimeout(reannounceTimer);
         reannounceTimer = null;
       }
-      // Send RFC 6762 §10.1 goodbye packet (TTL = 0) before closing
       const goodbyePacket = buildStandardAResponse(0);
       await safeSend(goodbyePacket, MDNS_PORT, MDNS_ADDR);
       closed = true;

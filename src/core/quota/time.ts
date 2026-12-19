@@ -3,7 +3,6 @@ export const FIVE_HOUR_MS = 5 * 3_600_000;
 export const ONE_DAY_MS = 86_400_000;
 export const SEVEN_DAY_MS = 7 * 86_400_000;
 
-/** Accept timestamps between 2000-01-01T00:00:00Z and 2100-01-01T00:00:00Z. Rejects Go 1970/0001 zero-times. */
 export const MIN_VALID_EPOCH_MS = 946_684_800_000;
 export const MAX_VALID_EPOCH_MS = 4_102_444_800_000;
 
@@ -36,10 +35,6 @@ export function computePercentPair(input: {
   return { remainingPercent: null, usedPercent: null };
 }
 
-/**
- * Format exact percentages for compact display while preserving fractional progress near 0% and 100%.
- * Full precision remains intact inside `remainingPercent` / `usedPercent` on `QuotaWindow`.
- */
 export function formatDisplayPercent(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const clamped = clampNumber(value, 0, 100);
@@ -51,11 +46,6 @@ export function formatDisplayPercent(value: number | null | undefined): string {
   return Number.isInteger(rounded) ? `${rounded.toFixed(0)}%` : `${rounded.toFixed(1)}%`;
 }
 
-/**
- * Normalizes Unix seconds (10-digit int/float), Unix ms (13-digit), or ISO-8601 strings
- * (including numeric offsets and Z) strictly to UTC epoch milliseconds.
- * Returns `null` for sentinels (`0`, `-1`, `"1970-01-01T00:00:00Z"`, `"0001-01-01T00:00:00Z"`).
- */
 export function normalizeEpochMs(raw: unknown): number | null {
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw <= 0) return null;
@@ -85,10 +75,6 @@ export function normalizeEpochMs(raw: unknown): number | null {
   return null;
 }
 
-/**
- * Computes `resetAtMs` from relative seconds strictly anchored to `anchorTimestampMs`
- * (the event/response capture time). Never falls back to `Date.now()`.
- */
 export function computeResetAtFromRelativeSeconds(
   resetsInSeconds: unknown,
   anchorTimestampMs: number | null | undefined
@@ -133,13 +119,6 @@ export interface CountdownEvaluation {
   isExpired: boolean;
 }
 
-/**
- * Computes minute-accurate countdown consistent with official provider CLIs (e.g. `agy /usage`):
- * - `resetAtMs == null`: `"Ready"` (inactive window)
- * - `remainingMs === 0`: `"Updating..."` (expired / awaiting rollover refresh, never negative or `"0m"`)
- * - `0 < remainingMs < 60_000`: `"< 1m"` (never `"0m"` while limit is active)
- * - `remainingMs >= 60_000`: `Math.floor(remainingMs / 60_000)` truncated to whole minutes (`"5d 19h 12m"`, `"4h 54m"`, `"18m"`).
- */
 export function evaluateCountdown(
   resetAtMs: number | null | undefined,
   nowMs: number,
@@ -278,10 +257,6 @@ export function formatMinutesAgo(fetchedAtMs: number | null | undefined, nowMs: 
   return rem > 0 ? `${hrs}h ${rem}m ago` : `${hrs}h ago`;
 }
 
-/**
- * Computes delay until the next minute (or second when a window is < 90s from reset),
- * capped at 15s so PC sleep/wake recovery happens within seconds without drift.
- */
 export function msUntilNextAlignedTick(
   nowMs: number,
   clockSkewMs = 0,

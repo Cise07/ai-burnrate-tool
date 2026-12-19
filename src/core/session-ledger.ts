@@ -228,6 +228,10 @@ function isEphemeralSubagentTurn(t: SessionStats['turnHistory'][number]): boolea
   );
 }
 
+function isPreservableSubagentTurn(t: SessionStats['turnHistory'][number]): boolean {
+  return Boolean(t.subagentId || t.subagentName === '/btw');
+}
+
 function turnSignature(t: SessionStats['turnHistory'][number]): string {
   return `${t.timestamp}|${t.normalizedModel}|${t.totalTokens}|${t.subagentId || ''}`;
 }
@@ -391,8 +395,7 @@ function mergePreservedEphemeralTurns(live: SessionStats, prev: SessionStats | u
 
   const preserved: SessionStats['turnHistory'] = [];
   for (const t of prev.turnHistory) {
-    if (!isEphemeralSubagentTurn(t)) continue;
-    // If this ephemeral subagent (/btw) is currently active on disk, live already has its freshest turns
+    if (!isPreservableSubagentTurn(t)) continue;
     if (t.subagentId && liveSubIds.has(t.subagentId)) continue;
     const sig = turnSignature(t);
     if (liveSigs.has(sig)) continue;
@@ -412,7 +415,6 @@ function absorbChildTurnsIntoParent(
   childSubagentTitle?: string
 ): SessionStats {
   if (childTurns.length === 0) return parent;
-  // Drop any stale copy of this exact childSubagentId from parent before adding the absorbed turns
   const retained = parent.turnHistory.filter((t) => t.subagentId !== childSubagentId);
   const existingSigs = new Set(retained.map(turnSignature));
   const toAdd: SessionStats['turnHistory'] = [];
@@ -496,7 +498,6 @@ export function reconcileSessionLedger(params: {
   const absorbedKeys = new Set<string>();
   let dirty = false;
 
-  // Purge obsolete separate entries for subagents now rolled up into their parent chat
   if (params.mergedSubagentKeys && params.mergedSubagentKeys.size > 0) {
     for (const subKey of params.mergedSubagentKeys) {
       absorbedKeys.add(subKey);
@@ -527,7 +528,6 @@ export function reconcileSessionLedger(params: {
     }
   }
 
-  // 0. Preserve previously persisted ephemeral turns (/btw) & orchestrator annotations on active sessions BEFORE checking absorbed entries
   for (const [key, live] of liveMap.entries()) {
     const prev = ledger.get(key);
     const withPreserved = preserveLedgerTurnAnnotations(
@@ -539,7 +539,6 @@ export function reconcileSessionLedger(params: {
     }
   }
 
-  // 0b. Roll up orphaned-on-disk or previously-archived /btw & subagent entries into their parent chat
   if (params.resolveRolledUpParent) {
     const tryAbsorb = (key: string, candidate: SessionStats): boolean => {
       if (candidate.untrackedHistory || candidate.turnHistory.length === 0) return false;
@@ -591,7 +590,6 @@ export function reconcileSessionLedger(params: {
     }
   }
 
-  // 0c. Backfill missing subagentTitle on previously preserved /btw runs from history.jsonl
   if (params.resolveBtwTurnTitle) {
     const backfillSessionBtwTitles = (session: SessionStats): SessionStats => {
       const untitledEarliest = new Map<string, string>();
@@ -634,7 +632,6 @@ export function reconcileSessionLedger(params: {
     }
   }
 
-  // 1. Upsert active sessions (restoring previously deleted ones if they reappear on disk)
   for (const [key, live] of liveMap.entries()) {
     const prev = ledger.get(key);
     if (hasSessionChanged(prev, live)) {
@@ -643,7 +640,6 @@ export function reconcileSessionLedger(params: {
     }
   }
 
-  // 2. Archive orphaned deleted sessions (e.g. Antigravity brain/ left behind after conversation DB removal)
   for (const [key, orphan] of orphanMap.entries()) {
     const prev = ledger.get(key);
     const withPreserved = preserveLedgerTurnAnnotations(
@@ -668,7 +664,6 @@ export function reconcileSessionLedger(params: {
     }
   }
 
-  // 3. Mark previously recorded sessions that disappeared from disk as deleted (or drop unused 0-turn empty chats)
   for (const [key, prev] of ledger.entries()) {
     if (liveMap.has(key) || orphanMap.has(key)) continue;
     const toolRootExists =
@@ -726,7 +721,6 @@ export function upsertSingleSessionToLedger(session: SessionStats): boolean {
     prev
   );
 
-  // Never downgrade an already richer snapshot in the ledger
   if (prev && prev.turns > preservedSession.turns && prev.totalTokens >= preservedSession.totalTokens) {
     return false;
   }
@@ -1014,7 +1008,6 @@ export function importSessionLedgerSnapshot(
     };
   }
 
-  // Merge mode: preserve active/local sessions and merge any missing sessions or turns from backup
   const nextSessions = new Map(current.sessions);
   for (const [key, inc] of validIncoming.entries()) {
     const prev = nextSessions.get(key);

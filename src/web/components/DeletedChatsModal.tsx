@@ -236,7 +236,6 @@ export function DeletedChatsModal({
       aria-labelledby="deleted-modal-title"
       className="dash-dialog w-[min(calc(100vw-1rem),42rem)]"
     >
-      {/* Modal Header */}
       <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--border-hairline)] flex items-start justify-between gap-2.5 bg-[var(--bg-modal-band)] shrink-0">
         <div className="flex items-start gap-2.5 sm:gap-3 min-w-0">
           <div className="p-2 rounded-xl bg-[var(--accent-rose-soft)] border border-[var(--accent-rose-border)] text-[var(--accent-rose)] mt-0.5 shrink-0">
@@ -289,7 +288,6 @@ export function DeletedChatsModal({
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain sm:overflow-hidden sm:flex sm:flex-col">
-        {/* Responsive Summary Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-3 px-3.5 sm:px-5 py-3 border-b border-[var(--border-hairline)] bg-transparent shrink-0">
           <div className="glass-subcard rounded-lg px-2.5 sm:px-3 py-2 min-w-0">
             <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--ink-tertiary)] truncate">
@@ -327,7 +325,6 @@ export function DeletedChatsModal({
           </div>
         </div>
 
-        {/* Legacy Banner */}
         {legacyDeletedCount > 0 && (
           <div
             aria-hidden={hideLegacyDeleted}
@@ -343,7 +340,6 @@ export function DeletedChatsModal({
           </div>
         )}
 
-        {/* Search Bar & Legacy Actions */}
         {(deletedSessions.length > 0 || dismissedLegacyCount > 0) && (
           <div className="px-3.5 sm:px-5 py-2.5 sm:py-3 border-b border-[var(--border-hairline)] bg-[var(--bg-modal-band)] flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 shrink-0">
             {deletedSessions.length > 0 && (
@@ -452,7 +448,6 @@ export function DeletedChatsModal({
           </div>
         )}
 
-        {/* Scrollable Deleted Chats List */}
         <div className="sm:flex-1 sm:min-h-0 sm:overflow-y-auto sm:overscroll-contain p-3.5 sm:p-5 space-y-2.5">
           {deletedSessions.length === 0 ? (
             <div className="py-10 text-center space-y-2">

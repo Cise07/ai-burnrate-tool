@@ -88,7 +88,9 @@ function formatTokens(n: number): string {
 function formatWindowCompact(tokens: number): string {
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
-    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+    const rounded = Math.round(m);
+    if (Math.abs(m - rounded) < 0.06) return `${rounded}M`;
+    return `${m.toFixed(1)}M`;
   }
   return `${Math.round(tokens / 1_000)}K`;
 }
@@ -148,7 +150,7 @@ function getFillTone(fillPct: number): {
   textClass: string;
   badgeClass: string;
 } {
-  if (fillPct >= 85) {
+  if (fillPct >= 80) {
     return {
       barColor: 'var(--accent-rose)',
       textClass: 'text-[var(--accent-rose)]',
@@ -156,7 +158,7 @@ function getFillTone(fillPct: number): {
         'bg-[var(--accent-rose-soft)] text-[var(--accent-rose)] border-[var(--accent-rose-border)]',
     };
   }
-  if (fillPct >= 65) {
+  if (fillPct >= 60) {
     return {
       barColor: 'var(--accent-amber)',
       textClass: 'text-[var(--accent-amber)]',
@@ -180,11 +182,11 @@ function getFillTone(fillPct: number): {
   };
 }
 
-function getModelDotColor(normalizedModel: string, label: string): string {
+function getModelDotColor(normalizedModel: string, label: string, provider?: string): string {
   const probe = (normalizedModel || label).toLowerCase();
   if (probe.includes('orchestrator')) return 'var(--accent-teal)';
-  if (/(claude|opus|sonnet|haiku)/.test(probe)) return 'var(--tool-claude)';
-  if (/(gpt|codex|o3|o4)/.test(probe)) return 'var(--tool-codex)';
+  if (provider === 'anthropic' || probe.startsWith('claude')) return 'var(--tool-claude)';
+  if (provider === 'openai' || /^(?:gpt|codex|o[3-9](?:$|[^0-9]))/.test(probe)) return 'var(--tool-codex)';
   return 'var(--tool-antigravity)';
 }
 
@@ -237,15 +239,18 @@ function ContextFillBar({
 }) {
   const tone = getFillTone(fillPct);
   const clampedFill = Math.min(100, Math.max(0, fillPct));
-  const cachedPct =
-    windowTokens > 0 ? Math.min(clampedFill, (cachedTokens / windowTokens) * 100) : 0;
-  const freshPct =
-    windowTokens > 0
-      ? Math.min(Math.max(0, clampedFill - cachedPct), (freshTokens / windowTokens) * 100)
-      : 0;
+  const safeCached = Math.max(0, cachedTokens);
+  const safeFresh = Math.max(0, freshTokens);
+  const totalParts = safeCached + safeFresh;
+  const cachedShare = totalParts > 0 ? safeCached / totalParts : 1;
+  const freshShare = totalParts > 0 ? safeFresh / totalParts : 0;
+  const rawCachedPct = clampedFill * cachedShare;
+  const rawFreshPct = clampedFill * freshShare;
+  const visibleFresh = currentTokens > 0 && safeFresh > 0 ? Math.max(rawFreshPct, 1.5) : 0;
   const visibleCached =
-    currentTokens > 0 && cachedPct > 0 ? Math.max(cachedPct, freshPct === 0 ? 2 : 1.5) : 0;
-  const visibleFresh = currentTokens > 0 && freshPct > 0 ? Math.max(freshPct, 1.5) : 0;
+    currentTokens > 0 && safeCached > 0
+      ? Math.max(Math.min(rawCachedPct, 100 - visibleFresh), safeFresh === 0 ? 2 : 1.5)
+      : 0;
 
   return (
     <div

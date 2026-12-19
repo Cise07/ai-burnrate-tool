@@ -253,7 +253,6 @@ export function printCliReport(snapshot: BurnrateSnapshot, options: CliReportOpt
   );
   console.log(pc.dim('─'.repeat(104)));
 
-  // Tool Summary Table
   console.log(`\n${pc.bold(pc.white('  TOOL BREAKDOWN'))}`);
   console.log(
     `  ${padRight(pc.dim('Tool'), 18)} ${padLeft(pc.dim('Chats'), 6)} ${padLeft(pc.dim('Turns'), 7)} ${padLeft(pc.dim('Input'), 10)} ${padLeft(pc.dim('Cache Read'), 12)} ${padLeft(pc.dim('Output'), 10)} ${padLeft(pc.dim('Total Tok'), 11)} ${padLeft(pc.dim('Cache Saved'), 12)} ${padLeft(pc.dim('API Cost'), 10)}`
@@ -272,7 +271,6 @@ export function printCliReport(snapshot: BurnrateSnapshot, options: CliReportOpt
     );
   }
 
-  // Live Remaining Quota Table [Experimental]
   if (snapshot.settings?.experimentalQuota !== false && snapshot.quotas) {
     const evalNowMs = snapshot.serverNowMs ?? Date.now();
     const providers = (
@@ -368,7 +366,6 @@ export function printCliReport(snapshot: BurnrateSnapshot, options: CliReportOpt
     }
   }
 
-  // Model Breakdown Table
   if (byModel.size > 0) {
     console.log(`\n${pc.bold(pc.white('  MODEL BREAKDOWN'))}`);
     console.log(
@@ -411,7 +408,6 @@ export function printCliReport(snapshot: BurnrateSnapshot, options: CliReportOpt
     }
   }
 
-  // Grouped Workspaces & Recent Chats Table
   console.log(`\n${pc.bold(pc.white('  WORKSPACES & RECENT CHATS'))}`);
   console.log(
     `  ${padRight(pc.dim('Tool'), 13)} ${padRight(pc.dim('Workspace / Chat'), 30)} ${padRight(pc.dim('Model(s)'), 18)} ${padLeft(pc.dim('Turns'), 6)} ${padLeft(pc.dim('Cache'), 8)} ${padLeft(pc.dim('Output'), 8)} ${padLeft(pc.dim('Cost'), 8)} ${padLeft(pc.dim('Modified'), 11)}`

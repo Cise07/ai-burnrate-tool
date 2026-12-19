@@ -131,7 +131,6 @@ export function importBackupBundle(
   const mode: BackupImportMode = options.mode === 'replace' ? 'replace' : 'merge';
   const bundle = validateBackupBundle(raw);
 
-  // Restore user settings (subscriptions, layout, includeDeletedInTotals, trackingStartAt)
   let settingsRestored = false;
   if (bundle.settings) {
     const targetSettings =
@@ -142,12 +141,10 @@ export function importBackupBundle(
     settingsRestored = true;
   }
 
-  // Restore or merge historical pricing ledger
   const pricingRes = bundle.pricingLedger
     ? importPricingLedger(bundle.pricingLedger, mode)
     : { snapshotsAdded: 0, modelsMerged: 0 };
 
-  // Restore or merge sessions ledger (archived sessions + deleted chats + /btw turns + dismissed legacy keys)
   const sessionsRes = importSessionLedgerSnapshot(bundle.sessionsLedger, mode, bundle.exportedAt);
 
   return {

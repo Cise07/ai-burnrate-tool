@@ -5,8 +5,8 @@ export type TimeRange = 'month' | '24h' | '7d' | '30d' | 'all';
 export type Currency = 'USD' | 'EUR';
 
 export const EUR_RATE = 0.92;
-export const EUR_TAX_RATE = 0.22; // 22% VAT (IVA) on subscriptions
-export const USD_TAX_RATE = 0.075; // ~7.5% average US sales tax on subscriptions
+export const EUR_TAX_RATE = 0.22;
+export const USD_TAX_RATE = 0.075;
 
 export function getTaxLabel(currency: Currency): string {
   return currency === 'EUR' ? 'IVA 22%' : 'Tax 7.5%';
@@ -1498,7 +1498,7 @@ export function computeMonthlyProjection(sessions: SessionStats[], now = Date.no
 
 export interface HeatmapDay {
   date: string;
-  dayOfWeek: number; // 0 = Mon .. 6 = Sun
+  dayOfWeek: number;
   weekIndex: number;
   costUSD: number;
   tokens: number;
@@ -1522,11 +1522,10 @@ export function computeDailyHeatmap(sessions: SessionStats[], weeks = 13, now = 
     }
   }
 
-  // Align end date to the Sunday of the current week or today, starting on a Monday `weeks` weeks back
   const today = new Date(now);
   today.setHours(0, 0, 0, 0);
-  const jsDow = today.getDay(); // 0=Sun..6=Sat
-  const monDow = (jsDow + 6) % 7; // 0=Mon..6=Sun
+  const jsDow = today.getDay();
+  const monDow = (jsDow + 6) % 7;
   const totalDays = (weeks - 1) * 7 + monDow + 1;
 
   const startDate = new Date(today.getTime() - (totalDays - 1) * 24 * 3600 * 1000);

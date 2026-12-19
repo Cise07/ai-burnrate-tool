@@ -1,8 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 
-/* Physically inspired convex squircle optical lens map (R = dx, G = dy, neutral 128 center)
-   computed at the target element's exact aspect ratio so all 4 edges have uniform
-   iOS Liquid Glass bevel thickness and exact corner curvature at every DPR (1x–4x). */
 function createSquircleLensMap(
   cssWidth: number,
   cssHeight: number,
@@ -86,9 +83,6 @@ function createSquircleLensMap(
   return canvas.toDataURL('image/png');
 }
 
-/* GPU-friendly optical backdrop + Apple iOS Liquid Glass SVG refraction filters for the dashboard.
-   Uses filterUnits="userSpaceOnUse" matched to live offsetWidth/offsetHeight so the lens stays
-   100% locked inside the floating header at every DPR (1x–4x on both desktop and mobile LAN). */
 export function AmbientBackdrop() {
   const [barSize, setBarSize] = useState<{ w: number; h: number }>({ w: 1280, h: 58 });
 
@@ -138,9 +132,6 @@ export function AmbientBackdrop() {
 
   const cardLensMap = useMemo(() => createSquircleLensMap(640, 620, 22, 18), []);
 
-  // Pre-decode PNG displacement maps before enabling SVG backdrop-filter so Chromium
-  // paints crisp refracted glass immediately on reload without needing a click.
-  // Skip WebKit/iOS & Firefox because Core Animation drops backdrop-filter when url(#...) is present.
   useEffect(() => {
     if (typeof document === 'undefined' || !barLensMap || !cardLensMap) return;
     const ua = navigator.userAgent;
@@ -202,7 +193,6 @@ export function AmbientBackdrop() {
         style={{ position: 'fixed', width: 0, height: 0, overflow: 'hidden' }}
       >
         <defs>
-          {/* Floating dashboard header: userSpaceOnUse exact-px bevel + RGB prism dispersion */}
           <filter
             id="ios-liquid-glass-bar"
             filterUnits="userSpaceOnUse"
@@ -274,7 +264,6 @@ export function AmbientBackdrop() {
             )}
           </filter>
 
-          {/* Modal Liquid Glass: exact-px convex bevel refraction */}
           <filter
             id="ios-liquid-glass-card"
             filterUnits="userSpaceOnUse"

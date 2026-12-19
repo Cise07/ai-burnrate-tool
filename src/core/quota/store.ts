@@ -254,7 +254,6 @@ export function sanitizeQuotaStore(raw: unknown): QuotaStoreFile {
   const obj = raw as Record<string, unknown>;
   const schemaVersion = typeof obj.schemaVersion === 'number' ? obj.schemaVersion : 1;
 
-  // Migrate v3 official telemetry for Claude/Codex cleanly while discarding legacy Antigravity heuristic calibrations
   if (schemaVersion < CURRENT_QUOTA_SCHEMA_VERSION) {
     const rawTel =
       obj.telemetry && typeof obj.telemetry === 'object'
@@ -374,7 +373,6 @@ export function saveProviderQuotaSnapshot(
     snapshot.sourceUpdatedAtMs < existing.sourceUpdatedAtMs &&
     snapshot.status !== 'auth_error'
   ) {
-    // Ignore stale out-of-order updates for the same account
     return store;
   }
 
@@ -390,13 +388,4 @@ export function saveProviderQuotaSnapshot(
       ...(rawPayload !== undefined ? { [snapshot.provider]: sanitizeRawPayload(rawPayload) } : {}),
     },
   });
-}
-
-export function resetQuotaStoreForTests(): void {
-  memoryQuotaStore = {
-    schemaVersion: CURRENT_QUOTA_SCHEMA_VERSION,
-    updatedAtMs: 0,
-    providers: {},
-    rawPayloads: {},
-  };
 }

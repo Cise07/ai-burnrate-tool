@@ -302,7 +302,6 @@ export class QuotaEngine {
 
     if (earliestResetMs === null || targetProvider === null) return;
 
-    // Rollover + small jitter (+2s to +5s) avoids thundering herd at exact window boundaries
     const jitterMs = 2000 + Math.floor(Math.random() * 3000);
     const delayMs = Math.min(2_147_483_000, Math.max(2000, earliestResetMs - nowMs + jitterMs));
     const providerToRefresh = targetProvider;

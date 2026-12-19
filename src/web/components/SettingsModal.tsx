@@ -275,7 +275,6 @@ export function SettingsModal({
     }
   }, [isOpen, settings, activePage]);
 
-  /* Sync native close (Esc, back gesture, closedby="any") back to React state + Safari fallback */
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -525,7 +524,6 @@ export function SettingsModal({
       aria-labelledby="settings-modal-title"
       className="dash-dialog w-[min(calc(100vw-1rem),38rem)]"
     >
-      {/* Header */}
       <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--border-hairline)] flex items-start justify-between gap-3 bg-[var(--bg-modal-band)] shrink-0">
         <div className="flex items-start gap-3 min-w-0">
           <div className="p-2 rounded-xl bg-[var(--accent-teal-soft)] border border-[var(--accent-teal-border)] text-[var(--accent-teal)] mt-0.5 shrink-0">
@@ -550,9 +548,7 @@ export function SettingsModal({
         </button>
       </div>
 
-      {/* Scrollable Body */}
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-5">
-        {/* Subscriptions */}
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-xs font-mono uppercase tracking-wider text-[var(--ink-tertiary)]">
@@ -629,7 +625,6 @@ export function SettingsModal({
           </div>
         </div>
 
-        {/* Tool Spend Reset / Tracking Start Date */}
         <div className="space-y-2.5 pt-3 border-t border-[var(--border-hairline)]">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-xs font-mono uppercase tracking-wider text-[var(--ink-tertiary)] flex items-center gap-1.5">
@@ -885,7 +880,6 @@ export function SettingsModal({
           </div>
         </div>
 
-        {/* Totals, Deleted Inclusion & Experimental Features */}
         <div className="space-y-2.5 pt-3 border-t border-[var(--border-hairline)]">
           <button
             type="button"
@@ -957,7 +951,6 @@ export function SettingsModal({
           </button>
         </div>
 
-        {/* Portable Backup & Restore */}
         <div className="glass-subcard rounded-xl p-3.5 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink-primary)]">
@@ -1036,7 +1029,6 @@ export function SettingsModal({
           )}
         </div>
 
-        {/* Auto-Archive Offline Hooks Status */}
         <div className="glass-subcard rounded-xl p-3.5 space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink-primary)]">
             <ShieldCheck className="w-4 h-4 text-[var(--accent-teal)] shrink-0" />
@@ -1072,7 +1064,6 @@ export function SettingsModal({
         </div>
       </div>
 
-      {/* Footer */}
       <div className="px-4 sm:px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-modal-band)] flex items-center justify-end gap-2 shrink-0">
         <button
           type="button"

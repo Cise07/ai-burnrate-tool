@@ -2,7 +2,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { LongContextTier, ModelRate, PricingConfig, RateSnapshot, ToolSource } from './types.js';
+import type {
+  CompositeModelSpec,
+  LongContextTier,
+  ModelRate,
+  PricingConfig,
+  RateSnapshot,
+  ToolSource,
+} from './types.js';
+import {
+  canonicalizeModelId,
+  deriveCompositeModelRates,
+  discoverLiteLlmModels,
+  discoverOpenRouterModels,
+  inferProviderFamily,
+  matchCatalogModelKey,
+  reconcileDynamicPromo,
+  stripModelQualifiers,
+} from './model-registry.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,11 +30,51 @@ const LITELLM_COMMIT_URL =
   'https://api.github.com/repos/BerriAI/litellm/commits?path=model_prices_and_context_window.json&per_page=1';
 const REPO_PRICING_URL =
   'https://raw.githubusercontent.com/Cise07/ai-burnrate-tool/main/config/pricing.json';
+const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
 
-export const PRICING_SYNC_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const PRICING_SYNC_LOCK_STALE_MS = 60 * 1000; // 60 seconds
+export const PRICING_SYNC_TTL_MS = 30 * 60 * 1000;
+const PRICING_SYNC_LOCK_STALE_MS = 60 * 1000;
+const UNKNOWN_MODEL_SYNC_COOLDOWN_MS = 5 * 60 * 1000;
 
 let cachedPricing: PricingConfig | null = null;
+const unresolvedRawModels = new Set<string>();
+let lastUnknownModelSyncMs = 0;
+
+function recordUnresolvedModel(rawModel: string): void {
+  const trimmed = rawModel.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 96 || unresolvedRawModels.size >= 32) return;
+  unresolvedRawModels.add(trimmed);
+}
+
+export function hasUnresolvedModels(): boolean {
+  return unresolvedRawModels.size > 0;
+}
+
+export function clearUnresolvedModels(): void {
+  unresolvedRawModels.clear();
+}
+
+export async function syncPricingIfUnknownModelsDetected(): Promise<{
+  updated: boolean;
+  effectiveFrom?: string;
+  notModified?: boolean;
+}> {
+  if (unresolvedRawModels.size === 0) return { updated: false };
+  if (
+    process.env.BURNRATE_DISABLE_PRICING_SYNC === '1' ||
+    process.env.BURNRATE_DISABLE_PRICING_SYNC === 'true'
+  ) {
+    return { updated: false };
+  }
+  const now = Date.now();
+  if (now - lastUnknownModelSyncMs < UNKNOWN_MODEL_SYNC_COOLDOWN_MS) {
+    return { updated: false };
+  }
+  lastUnknownModelSyncMs = now;
+  const res = await syncOfficialPricing({ force: true });
+  unresolvedRawModels.clear();
+  return res;
+}
 
 export function getPackageRoot(): string {
   let current = __dirname;
@@ -51,14 +108,10 @@ export function releasePricingSyncLock(): void {
       fs.unlinkSync(lockPath);
     }
   } catch {
-    // ignore lock cleanup errors
+    // ignore
   }
 }
 
-/**
- * Atomically checks TTL (`lastSyncCheckedAt`) and acquires a short-lived lock file
- * (`O_CREAT | O_EXCL`) so concurrent hook invocations never spawn duplicate background syncs.
- */
 export function tryClaimBackgroundPricingSync(ttlMs = PRICING_SYNC_TTL_MS): boolean {
   if (process.env.BURNRATE_DISABLE_PRICING_SYNC === '1' || process.env.BURNRATE_DISABLE_PRICING_SYNC === 'true') {
     return false;
@@ -76,7 +129,7 @@ export function tryClaimBackgroundPricingSync(ttlMs = PRICING_SYNC_TTL_MS): bool
       }
     }
   } catch {
-    // Proceed to lock check if ledger is unreadable
+    // proceed to lock check
   }
 
   const lockPath = getPricingSyncLockPath();
@@ -107,7 +160,6 @@ export function tryClaimBackgroundPricingSync(ttlMs = PRICING_SYNC_TTL_MS): bool
 
   if (acquire()) return true;
 
-  // Check if an existing lock is stale (e.g. crashed background process)
   try {
     const st = fs.statSync(lockPath);
     if (now - st.mtimeMs >= PRICING_SYNC_LOCK_STALE_MS) {
@@ -115,7 +167,7 @@ export function tryClaimBackgroundPricingSync(ttlMs = PRICING_SYNC_TTL_MS): bool
       return acquire();
     }
   } catch {
-    // Another worker released it between openSync and statSync
+    // released concurrently
   }
   return false;
 }
@@ -157,11 +209,11 @@ export function saveUserLedger(config: PricingConfig): void {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {
-        // ignore cleanup error
+        // ignore
       }
     }
   } catch {
-    // Ignore write errors on read-only environments
+    // ignore read-only fs
   }
 }
 
@@ -176,8 +228,25 @@ export function loadPricing(forceReload = false): PricingConfig {
       const ledger = ensureHistoryInitialized(
         JSON.parse(fs.readFileSync(ledgerPath, 'utf-8')) as PricingConfig
       );
-      // Ensure any newly added models or newly annotated promo/longContext tiers in bundled config exist in ledger and all historical snapshots
-      const applyBundledPromoMigration = (target: ModelRate, source: ModelRate): boolean => {
+
+      const applySeedMetadataMigration = (target: ModelRate, source: ModelRate): boolean => {
+        let changed = false;
+        if (source.longContext && !target.longContext) {
+          target.longContext = structuredClone(source.longContext);
+          changed = true;
+        }
+        if (source.contextWindow && !target.contextWindow) {
+          target.contextWindow = source.contextWindow;
+          changed = true;
+        }
+        if (source.aliases && (!target.aliases || target.aliases.length === 0)) {
+          target.aliases = [...source.aliases];
+          changed = true;
+        }
+        if (source.composite && !target.composite) {
+          target.composite = structuredClone(source.composite);
+          changed = true;
+        }
         if (
           source.isPromo &&
           source.promoEnd &&
@@ -198,9 +267,9 @@ export function loadPricing(forceReload = false): PricingConfig {
           if (source.standardLongContext) {
             target.standardLongContext = structuredClone(source.standardLongContext);
           }
-          return true;
+          changed = true;
         }
-        return false;
+        return changed;
       };
 
       let migrated = false;
@@ -208,28 +277,16 @@ export function loadPricing(forceReload = false): PricingConfig {
         if (!ledger.models[k]) {
           ledger.models[k] = structuredClone(v);
           migrated = true;
-        } else {
-          if (v.longContext && !ledger.models[k].longContext) {
-            ledger.models[k].longContext = structuredClone(v.longContext);
-            migrated = true;
-          }
-          if (applyBundledPromoMigration(ledger.models[k], v)) {
-            migrated = true;
-          }
+        } else if (applySeedMetadataMigration(ledger.models[k], v)) {
+          migrated = true;
         }
         if (ledger.history) {
           for (const snap of ledger.history) {
             if (!snap.models[k]) {
               snap.models[k] = structuredClone(v);
               migrated = true;
-            } else {
-              if (v.longContext && !snap.models[k].longContext) {
-                snap.models[k].longContext = structuredClone(v.longContext);
-                migrated = true;
-              }
-              if (applyBundledPromoMigration(snap.models[k], v)) {
-                migrated = true;
-              }
+            } else if (applySeedMetadataMigration(snap.models[k], v)) {
+              migrated = true;
             }
           }
         }
@@ -243,7 +300,7 @@ export function loadPricing(forceReload = false): PricingConfig {
       cachedPricing = ledger;
       return cachedPricing;
     } catch {
-      // Fallback to bundled if ledger is corrupted
+      // fallback to bundled seed
     }
   }
 
@@ -255,6 +312,7 @@ export function loadPricing(forceReload = false): PricingConfig {
 const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_REPO_PRICING_BYTES = 1 * 1024 * 1024;
 const MAX_LITELLM_PRICING_BYTES = 12 * 1024 * 1024;
+const MAX_OPENROUTER_MODELS_BYTES = 6 * 1024 * 1024;
 const MAX_COMMIT_META_BYTES = 512 * 1024;
 
 function isValidModelRate(rate: unknown): rate is ModelRate {
@@ -309,6 +367,35 @@ function sanitizeLongContextTier(raw: unknown): LongContextTier | undefined {
   return undefined;
 }
 
+function sanitizeCompositeSpec(raw: unknown): CompositeModelSpec | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const c = raw as Record<string, unknown>;
+  if (
+    typeof c.plannerKey === 'string' &&
+    c.plannerKey.trim().length > 0 &&
+    !RESERVED_OBJECT_KEYS.has(c.plannerKey.trim()) &&
+    typeof c.executorKey === 'string' &&
+    c.executorKey.trim().length > 0 &&
+    !RESERVED_OBJECT_KEYS.has(c.executorKey.trim()) &&
+    typeof c.plannerShare === 'number' &&
+    Number.isFinite(c.plannerShare) &&
+    c.plannerShare >= 0 &&
+    c.plannerShare <= 1 &&
+    typeof c.executorShare === 'number' &&
+    Number.isFinite(c.executorShare) &&
+    c.executorShare >= 0 &&
+    c.executorShare <= 1
+  ) {
+    return {
+      plannerKey: c.plannerKey.trim().slice(0, 80),
+      executorKey: c.executorKey.trim().slice(0, 80),
+      plannerShare: c.plannerShare,
+      executorShare: c.executorShare,
+    };
+  }
+  return undefined;
+}
+
 function pickCleanModelRate(raw: unknown): ModelRate | null {
   if (!isValidModelRate(raw)) return null;
   const r = raw as ModelRate & Record<string, unknown>;
@@ -340,6 +427,35 @@ function pickCleanModelRate(raw: unknown): ModelRate | null {
   }
   const standardLongContext = sanitizeLongContextTier(r.standardLongContext);
   if (standardLongContext) clean.standardLongContext = standardLongContext;
+  if (
+    typeof r.contextWindow === 'number' &&
+    Number.isFinite(r.contextWindow) &&
+    r.contextWindow >= 4_096 &&
+    r.contextWindow <= 100_000_000
+  ) {
+    clean.contextWindow = Math.round(r.contextWindow);
+  }
+  if (Array.isArray(r.aliases)) {
+    const cleanAliases: string[] = [];
+    const seenAliases = new Set<string>();
+    for (const item of r.aliases) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim().toLowerCase();
+      if (
+        trimmed.length > 0 &&
+        trimmed.length <= 80 &&
+        !RESERVED_OBJECT_KEYS.has(trimmed) &&
+        !seenAliases.has(trimmed)
+      ) {
+        seenAliases.add(trimmed);
+        cleanAliases.push(trimmed);
+        if (cleanAliases.length >= 16) break;
+      }
+    }
+    if (cleanAliases.length > 0) clean.aliases = cleanAliases;
+  }
+  const composite = sanitizeCompositeSpec(r.composite);
+  if (composite) clean.composite = composite;
   return clean;
 }
 
@@ -448,6 +564,7 @@ export function importPricingLedger(
       ...(typeof inc.lastSyncCheckedAt === 'string' ? { lastSyncCheckedAt: inc.lastSyncCheckedAt } : {}),
       ...(typeof inc.litellmEtag === 'string' ? { litellmEtag: inc.litellmEtag } : {}),
       ...(typeof inc.repoPricingEtag === 'string' ? { repoPricingEtag: inc.repoPricingEtag } : {}),
+      ...(typeof inc.openRouterEtag === 'string' ? { openRouterEtag: inc.openRouterEtag } : {}),
       models: nextModels,
       history: nextHistory,
     };
@@ -459,7 +576,6 @@ export function importPricingLedger(
     };
   }
 
-  // Merge mode: preserve existing local history + add any missing snapshots chronologically
   const nextHistory = [...(current.history || [])];
   const existingKeys = new Set(nextHistory.map((h) => h.effectiveFrom));
   let snapshotsAdded = 0;
@@ -529,222 +645,6 @@ function ratesDiffer(a: Record<string, ModelRate>, b: Record<string, ModelRate>)
   return false;
 }
 
-const round4 = (n: number): number => Number(n.toFixed(4));
-
-function extractLiteLlmLongContextTier(
-  entry: Record<string, any>,
-  provider: string,
-  baseInputPer1M: number,
-  baseCacheReadPer1M: number
-): LongContextTier | undefined {
-  let bestThreshold = 0;
-  let bestInput = 0;
-  let bestOutput = 0;
-  let bestCacheRead: number | undefined;
-  let bestCacheWrite: number | undefined;
-
-  for (const [field, rawVal] of Object.entries(entry)) {
-    const match = field.match(/^input_cost_per_token_above_(\d+)k_tokens$/);
-    if (!match || typeof rawVal !== 'number' || rawVal <= 0) continue;
-    const kNum = Number.parseInt(match[1], 10);
-    if (!Number.isFinite(kNum) || kNum <= 0) continue;
-
-    const outRaw = entry[`output_cost_per_token_above_${kNum}k_tokens`];
-    if (typeof outRaw !== 'number' || outRaw <= 0) continue;
-
-    const thresholdTokens = kNum * 1_000;
-    if (bestThreshold === 0 || thresholdTokens < bestThreshold) {
-      bestThreshold = thresholdTokens;
-      bestInput = round4(rawVal * 1_000_000);
-      bestOutput = round4(outRaw * 1_000_000);
-      const cacheReadRaw = entry[`cache_read_input_token_cost_above_${kNum}k_tokens`];
-      const cacheWriteRaw = entry[`cache_creation_input_token_cost_above_${kNum}k_tokens`];
-      bestCacheRead =
-        typeof cacheReadRaw === 'number' && cacheReadRaw >= 0
-          ? round4(cacheReadRaw * 1_000_000)
-          : undefined;
-      bestCacheWrite =
-        typeof cacheWriteRaw === 'number' && cacheWriteRaw > 0
-          ? round4(cacheWriteRaw * 1_000_000)
-          : undefined;
-    }
-  }
-
-  if (bestThreshold <= 0 || bestInput <= 0 || bestOutput <= 0) return undefined;
-
-  const cacheReadRatio = baseInputPer1M > 0 ? baseCacheReadPer1M / baseInputPer1M : 0.1;
-  const cacheRead =
-    bestCacheRead !== undefined ? bestCacheRead : round4(bestInput * cacheReadRatio);
-  const cacheWrite =
-    provider === 'anthropic'
-      ? bestCacheWrite ?? round4(bestInput * 1.25)
-      : bestInput;
-
-  return {
-    thresholdTokens: bestThreshold,
-    input: bestInput,
-    output: bestOutput,
-    cacheRead,
-    cacheWrite,
-  };
-}
-
-function stripPromoMetadata(rate: ModelRate): ModelRate {
-  const {
-    promoStart: _ps,
-    promoEnd: _pe,
-    promoNote: _pn,
-    standardInput: _si,
-    standardOutput: _so,
-    standardCacheRead: _scr,
-    standardCacheWrite: _scw,
-    standardLongContext: _slc,
-    ...clean
-  } = rate;
-  return { ...clean, isPromo: false };
-}
-
-function buildGooglePromoRate(
-  ourKey: string,
-  existing: ModelRate,
-  inputPer1M: number,
-  outputPer1M: number,
-  cacheReadPer1M: number,
-  cacheWritePer1M: number
-): ModelRate {
-  const base: ModelRate = {
-    ...existing,
-    input: inputPer1M,
-    output: outputPer1M,
-    cacheRead: cacheReadPer1M,
-    cacheWrite: cacheWritePer1M,
-  };
-
-  if (ourKey === 'gemini-4-neon') {
-    // Standard tier Neon launch pricing ($3.00 / $15.00 / $0.15) has no introductory promo
-    if (inputPer1M >= 3.0) return stripPromoMetadata(base);
-    return {
-      ...base,
-      isPromo: true,
-      standardInput: existing.standardInput || 3.0,
-      standardOutput: existing.standardOutput || 15.0,
-      standardCacheRead: existing.standardCacheRead || 0.15,
-      standardCacheWrite: existing.standardCacheWrite || 3.0,
-    };
-  }
-
-  if (ourKey === 'gemini-4-hydrogen') {
-    // Standard tier Hydrogen launch pricing ($1.50 / $7.50 / $0.075) has no introductory promo
-    if (inputPer1M >= 1.5) return stripPromoMetadata(base);
-    return {
-      ...base,
-      isPromo: true,
-      standardInput: existing.standardInput || 1.5,
-      standardOutput: existing.standardOutput || 7.5,
-      standardCacheRead: existing.standardCacheRead || 0.075,
-      standardCacheWrite: existing.standardCacheWrite || 1.5,
-    };
-  }
-
-  if (ourKey === 'gemini-4-argon' || ourKey === 'gemini-4-carbon') {
-    if (inputPer1M > 2.0) return stripPromoMetadata(base);
-    return {
-      ...base,
-      isPromo: true,
-      promoStart: existing.promoStart || '2026-10-21T00:00:00.000Z',
-      promoEnd: existing.promoEnd || '2026-11-30T23:59:59.999Z',
-      promoNote: 'Google AI Launch Promo (-50%, Oct 21 – Nov 30, 2026)',
-      standardInput: 4.0,
-      standardOutput: 20.0,
-      standardCacheRead: 0.2,
-      standardCacheWrite: 4.0,
-    };
-  }
-
-  if (ourKey === 'gemini-3.8-flash') {
-    if (inputPer1M > 0.75) return stripPromoMetadata(base);
-    return {
-      ...base,
-      isPromo: true,
-      promoStart: existing.promoStart || '2026-09-15T00:00:00.000Z',
-      promoEnd: existing.promoEnd || '2026-12-31T23:59:59.999Z',
-      promoNote: 'Google AI Promo (-50%, Sep 15 – Dec 31, 2026)',
-      standardInput: existing.standardInput || 1.5,
-      standardOutput: existing.standardOutput || 7.5,
-      standardCacheRead: existing.standardCacheRead || 0.15,
-      standardCacheWrite: existing.standardCacheWrite || 1.5,
-    };
-  }
-
-  if (ourKey.includes('flash')) {
-    const threshold = ourKey.includes('lite') ? 0.1 : 0.3;
-    if (inputPer1M > threshold) return stripPromoMetadata(base);
-    return {
-      ...base,
-      isPromo: true,
-      promoStart: existing.promoStart || '2026-06-01T00:00:00.000Z',
-      promoEnd: existing.promoEnd || '2026-12-31T23:59:59.999Z',
-      promoNote: existing.promoNote || 'Promo Google AI Introductory',
-      standardInput: existing.standardInput || (ourKey.includes('lite') ? 0.15 : 0.5),
-      standardOutput: existing.standardOutput || (ourKey.includes('lite') ? 0.6 : 2.5),
-    };
-  }
-
-  if (ourKey.includes('pro')) {
-    if (inputPer1M > 1.25) return stripPromoMetadata(base);
-    return {
-      ...base,
-      isPromo: true,
-      promoStart: existing.promoStart || '2026-06-01T00:00:00.000Z',
-      promoEnd: existing.promoEnd || '2026-12-31T23:59:59.999Z',
-      promoNote: existing.promoNote || 'Promo Google AI (<200k tokens)',
-      standardInput: existing.standardInput || 2.5,
-      standardOutput: existing.standardOutput || 12.5,
-    };
-  }
-
-  return base;
-}
-
-const ORCHESTRATOR_PLANNER_SHARE = 0.3;
-const ORCHESTRATOR_EXECUTOR_SHARE = 0.7;
-
-function deriveOrchestratorRate(
-  plannerName: string,
-  planner: ModelRate,
-  executor: ModelRate,
-  existing: ModelRate
-): ModelRate {
-  const blend = (a: number, b: number) =>
-    round4(a * ORCHESTRATOR_PLANNER_SHARE + b * ORCHESTRATOR_EXECUTOR_SHARE);
-
-  const input = blend(planner.input, executor.input);
-  const output = blend(planner.output, executor.output);
-  const cacheRead = blend(planner.cacheRead, executor.cacheRead);
-  const cacheWrite = blend(planner.cacheWrite, executor.cacheWrite);
-  const hasPromo = Boolean(planner.isPromo || executor.isPromo);
-
-  if (!hasPromo) {
-    return stripPromoMetadata({ ...existing, input, output, cacheRead, cacheWrite });
-  }
-
-  return {
-    ...existing,
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    isPromo: true,
-    promoStart: planner.promoStart || executor.promoStart,
-    promoEnd: planner.promoEnd || executor.promoEnd,
-    promoNote: `Google AI Launch Promo on Planner ${plannerName} (-50% until Nov 30, 2026) + Hydrogen`,
-    standardInput: blend(planner.standardInput ?? planner.input, executor.standardInput ?? executor.input),
-    standardOutput: blend(planner.standardOutput ?? planner.output, executor.standardOutput ?? executor.output),
-    standardCacheRead: blend(planner.standardCacheRead ?? planner.cacheRead, executor.standardCacheRead ?? executor.cacheRead),
-    standardCacheWrite: blend(planner.standardCacheWrite ?? planner.cacheWrite, executor.standardCacheWrite ?? executor.cacheWrite),
-  };
-}
-
 async function fetchLiteLlmLastCommitIso(): Promise<string | null> {
   try {
     const res = await fetch(LITELLM_COMMIT_URL, {
@@ -769,12 +669,102 @@ async function fetchLiteLlmLastCommitIso(): Promise<string | null> {
   }
 }
 
-/**
- * Syncs latest official pricing without altering historical token calculations.
- * Uses conditional ETag (`If-None-Match` -> 304 Not Modified) for near-zero bandwidth/latency.
- * If any rate changed compared to the latest snapshot, a new RateSnapshot is appended
- * with an accurate `effectiveFrom` so past turns keep their original tariff.
- */
+export function mergeDiscoveredCatalog(
+  baseModels: Record<string, ModelRate>,
+  sources: {
+    litellm?: Record<string, any> | null;
+    openRouter?: unknown;
+    repoKeysHandled?: ReadonlySet<string>;
+  },
+  effectiveFromIso: string
+): { models: Record<string, ModelRate>; discoveredCount: number; updatedAny: boolean } {
+  const result: Record<string, ModelRate> = structuredClone(baseModels);
+  const repoHandled = sources.repoKeysHandled ?? new Set<string>();
+  const litellmTouched = new Set<string>();
+  let discoveredCount = 0;
+  let updatedAny = false;
+
+  const applyRegistryMap = (
+    registryModels: Record<string, ModelRate>,
+    sourceName: 'litellm' | 'openrouter'
+  ) => {
+    for (const [key, rawRate] of Object.entries(registryModels)) {
+      if (RESERVED_OBJECT_KEYS.has(key)) continue;
+      const cleanIncoming = pickCleanModelRate(rawRate);
+      if (!cleanIncoming) continue;
+      const prev = result[key];
+
+      if (!prev) {
+        result[key] = reconcileDynamicPromo(undefined, cleanIncoming, effectiveFromIso);
+        discoveredCount += 1;
+        updatedAny = true;
+        if (sourceName === 'litellm') litellmTouched.add(key);
+        continue;
+      }
+
+      if (sourceName === 'litellm' || (!litellmTouched.has(key) && !repoHandled.has(key))) {
+        result[key] = reconcileDynamicPromo(prev, cleanIncoming, effectiveFromIso);
+        updatedAny = true;
+        if (sourceName === 'litellm') litellmTouched.add(key);
+      } else {
+        let enriched = false;
+        if (cleanIncoming.contextWindow && !prev.contextWindow) {
+          prev.contextWindow = cleanIncoming.contextWindow;
+          enriched = true;
+        }
+        if (cleanIncoming.longContext && !prev.longContext) {
+          prev.longContext = cleanIncoming.longContext;
+          enriched = true;
+        }
+        if (cleanIncoming.aliases && cleanIncoming.aliases.length > 0) {
+          const merged = new Set([...(prev.aliases || []), ...cleanIncoming.aliases]);
+          if (merged.size > (prev.aliases?.length ?? 0)) {
+            prev.aliases = Array.from(merged).slice(0, 16);
+            enriched = true;
+          }
+        }
+        if (enriched) updatedAny = true;
+      }
+    }
+
+    for (const [existingKey, existingRate] of Object.entries(result)) {
+      if (
+        existingRate.composite ||
+        registryModels[existingKey] ||
+        (sourceName === 'openrouter' && litellmTouched.has(existingKey))
+      ) {
+        continue;
+      }
+      if (!Array.isArray(existingRate.aliases) || existingRate.aliases.length === 0) continue;
+      for (const alias of existingRate.aliases) {
+        const aliasHit = registryModels[alias];
+        if (!aliasHit) continue;
+        const cleanAliasHit = pickCleanModelRate(aliasHit);
+        if (!cleanAliasHit) continue;
+        result[existingKey] = reconcileDynamicPromo(
+          existingRate,
+          { ...cleanAliasHit, label: existingRate.label },
+          effectiveFromIso
+        );
+        if (sourceName === 'litellm') litellmTouched.add(existingKey);
+        updatedAny = true;
+        break;
+      }
+    }
+  };
+
+  if (sources.litellm && typeof sources.litellm === 'object') {
+    applyRegistryMap(discoverLiteLlmModels(sources.litellm), 'litellm');
+  }
+
+  if (sources.openRouter) {
+    applyRegistryMap(discoverOpenRouterModels(sources.openRouter), 'openrouter');
+  }
+
+  deriveCompositeModelRates(result);
+  return { models: result, discoveredCount, updatedAny };
+}
+
 export async function syncOfficialPricing(options: { force?: boolean } = {}): Promise<{
   updated: boolean;
   effectiveFrom?: string;
@@ -788,20 +778,27 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
       ? current.history[current.history.length - 1]
       : { effectiveFrom: '1970-01-01T00:00:00.000Z', models: current.models };
 
-  const candidateModels: Record<string, ModelRate> = structuredClone(latestSnapshot.models);
+  let candidateModels: Record<string, ModelRate> = structuredClone(latestSnapshot.models);
+  const syncStartIso = new Date().toISOString();
 
   let remoteUpdatedAt: string | null = null;
   let repoApplied = false;
   let litellmApplied = false;
+  let openRouterApplied = false;
   let nextRepoEtag = current.repoPricingEtag;
   let nextLitellmEtag = current.litellmEtag;
+  let nextOpenRouterEtag = current.openRouterEtag;
   let repoCallSucceeded = false;
   let litellmCallSucceeded = false;
+  let openRouterCallSucceeded = false;
   let repoNotModified = false;
   let litellmNotModified = false;
+  let openRouterNotModified = false;
+  const repoKeysHandled = new Set<string>();
+  let litellmPayload: Record<string, any> | null = null;
+  let openRouterPayload: unknown = null;
 
   try {
-    // 1. Try syncing from official GitHub repository pricing.json (with ETag)
     try {
       const headers: Record<string, string> = {};
       if (!force && current.repoPricingEtag) {
@@ -823,7 +820,7 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
           remoteConfig.models &&
           typeof remoteConfig.models === 'object' &&
           !Array.isArray(remoteConfig.models) &&
-          (!current.updatedAt || (remoteConfig.updatedAt && remoteConfig.updatedAt > current.updatedAt))
+          (force || !current.updatedAt || (remoteConfig.updatedAt && remoteConfig.updatedAt >= current.updatedAt))
         ) {
           for (const [k, rate] of Object.entries(remoteConfig.models)) {
             if (!k || RESERVED_OBJECT_KEYS.has(k)) continue;
@@ -834,6 +831,7 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
               });
               if (merged) {
                 candidateModels[k] = merged;
+                repoKeysHandled.add(k);
                 repoApplied = true;
               }
             }
@@ -841,10 +839,9 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
         }
       }
     } catch {
-      // Offline or repo unreachable; proceed to LiteLLM feed
+      // Offline or repo unreachable
     }
 
-    // 2. Sync official provider per-token rates from LiteLLM registry (with ETag)
     try {
       const headers: Record<string, string> = {};
       if (!force && current.litellmEtag) {
@@ -858,488 +855,234 @@ export async function syncOfficialPricing(options: { force?: boolean } = {}): Pr
         litellmCallSucceeded = true;
         const etag = res.headers.get('etag');
         if (etag) nextLitellmEtag = etag;
-        const litellm = await readResponseJsonBounded<Record<string, any>>(res, MAX_LITELLM_PRICING_BYTES);
-      const mapping: Array<{ ourKey: string; litellmKeys: string[] }> = [
-        {
-          ourKey: 'claude-3-7-sonnet',
-          litellmKeys: [
-            'anthropic.claude-3-7-sonnet-20250219-v1:0',
-            'claude-3-7-sonnet-20250219',
-            'claude-3-7-sonnet-latest',
-          ],
-        },
-        {
-          ourKey: 'claude-sonnet-4',
-          litellmKeys: [
-            'claude-sonnet-4-6',
-            'claude-sonnet-4-5-20250929',
-            'claude-sonnet-4-5',
-            'anthropic.claude-sonnet-4-5-20250929-v1:0',
-            'claude-sonnet-4-20250514',
-            'anthropic/claude-sonnet-4-20250514',
-          ],
-        },
-        {
-          ourKey: 'claude-3-5-sonnet',
-          litellmKeys: [
-            'anthropic.claude-3-5-sonnet-20241022-v2:0',
-            'claude-3-5-sonnet-20241022',
-            'claude-3-5-sonnet-latest',
-          ],
-        },
-        {
-          ourKey: 'claude-opus-5-5',
-          litellmKeys: [
-            'claude-opus-5-5',
-            'anthropic.claude-opus-5-5',
-          ],
-        },
-        {
-          ourKey: 'claude-opus-4-5',
-          litellmKeys: [
-            'claude-opus-5',
-            'claude-opus-4-8',
-            'claude-opus-4-7',
-            'claude-opus-4-6',
-            'claude-opus-4-5-20251101',
-            'claude-opus-4-5',
-            'anthropic.claude-opus-4-5-20251101-v1:0',
-          ],
-        },
-        {
-          ourKey: 'claude-opus-4',
-          litellmKeys: [
-            'anthropic.claude-opus-4-20250514-v1:0',
-            'claude-opus-4-20250514',
-            'anthropic/claude-opus-4-20250514',
-          ],
-        },
-        {
-          ourKey: 'claude-3-opus',
-          litellmKeys: [
-            'anthropic.claude-3-opus-20240229-v1:0',
-            'claude-3-opus-20240229',
-          ],
-        },
-        {
-          ourKey: 'claude-3-5-haiku',
-          litellmKeys: [
-            'anthropic.claude-3-5-haiku-20241022-v1:0',
-            'claude-3-5-haiku-20241022',
-            'claude-3-5-haiku-latest',
-          ],
-        },
-        {
-          ourKey: 'claude-haiku-4',
-          litellmKeys: [
-            'anthropic.claude-haiku-4-5-20251001-v1:0',
-            'claude-haiku-4-5-20251001',
-          ],
-        },
-        {
-          ourKey: 'gemini-4-argon',
-          litellmKeys: ['gemini/gemini-4-argon', 'vertex_ai/gemini-4-argon', 'gmi/google/gemini-4-argon'],
-        },
-        {
-          ourKey: 'gemini-4-carbon',
-          litellmKeys: ['gemini/gemini-4-carbon', 'vertex_ai/gemini-4-carbon', 'gmi/google/gemini-4-carbon'],
-        },
-        {
-          ourKey: 'gemini-4-neon',
-          litellmKeys: ['gemini/gemini-4-neon', 'vertex_ai/gemini-4-neon', 'gmi/google/gemini-4-neon', 'gemini-4-neon'],
-        },
-        {
-          ourKey: 'gemini-4-hydrogen',
-          litellmKeys: ['gemini/gemini-4-hydrogen', 'vertex_ai/gemini-4-hydrogen'],
-        },
-        {
-          ourKey: 'gemini-2.5-pro',
-          litellmKeys: ['gemini/gemini-2.5-pro', 'gemini-2.5-pro'],
-        },
-        {
-          ourKey: 'gemini-pro',
-          litellmKeys: ['gemini/gemini-2.5-pro', 'gemini-2.5-pro'],
-        },
-        {
-          ourKey: 'gemini-2.5-flash',
-          litellmKeys: ['gemini/gemini-2.5-flash', 'gemini-2.5-flash'],
-        },
-        {
-          ourKey: 'gemini-flash',
-          litellmKeys: ['gemini/gemini-2.5-flash', 'gemini-2.5-flash'],
-        },
-        {
-          ourKey: 'gemini-3.8-flash',
-          litellmKeys: ['gemini/gemini-3.8-flash', 'vertex_ai/gemini-3.8-flash', 'gemini-3.8-flash'],
-        },
-        {
-          ourKey: 'gemini-flash-lite',
-          litellmKeys: [
-            'gemini/gemini-2.5-flash-lite',
-            'gemini-2.5-flash-lite',
-            'gemini/gemini-flash-lite-latest',
-          ],
-        },
-        {
-          ourKey: 'gpt-6.2-astra',
-          litellmKeys: ['gpt-6.2-astra', 'openai/gpt-6.2-astra', 'openai.gpt-6.2-astra', 'gpt-6.2-astra-law'],
-        },
-        {
-          ourKey: 'gpt-6.2-sol',
-          litellmKeys: ['gpt-6.2-sol', 'openai/gpt-6.2-sol', 'openai.gpt-6.2-sol'],
-        },
-        {
-          ourKey: 'gpt-6.1-sol',
-          litellmKeys: ['gpt-6.1-sol', 'openai/gpt-6.1-sol', 'global.openai.gpt-6.1-sol'],
-        },
-        {
-          ourKey: 'gpt-6.1-terra',
-          litellmKeys: ['gpt-6.1-terra', 'openai/gpt-6.1-terra', 'global.openai.gpt-6.1-terra'],
-        },
-        {
-          ourKey: 'gpt-6-astra',
-          litellmKeys: ['gpt-6-astra', 'openai/gpt-6-astra', 'global.openai.gpt-6-astra', 'gpt-6-astra-law'],
-        },
-        {
-          ourKey: 'gpt-6-sol',
-          litellmKeys: ['gpt-6-sol', 'openai/gpt-6-sol', 'openai.gpt-6-sol'],
-        },
-        {
-          ourKey: 'gpt-6-luna',
-          litellmKeys: ['gpt-6-luna', 'openai/gpt-6-luna', 'openai.gpt-6-luna'],
-        },
-        {
-          ourKey: 'gpt-6-cyber',
-          litellmKeys: ['gpt-6-cyber', 'openai/gpt-6-cyber'],
-        },
-        {
-          ourKey: 'gpt-6-rosalind',
-          litellmKeys: ['gpt-6-rosalind', 'openai/gpt-6-rosalind'],
-        },
-        {
-          ourKey: 'gpt-5.6-sol',
-          litellmKeys: ['gpt-5.6-sol', 'openai/gpt-5.6-sol', 'gpt-5.6', 'global.openai.gpt-5.6-sol'],
-        },
-        {
-          ourKey: 'gpt-5.6-terra',
-          litellmKeys: ['gpt-5.6-terra', 'openai/gpt-5.6-terra', 'global.openai.gpt-5.6-terra'],
-        },
-        {
-          ourKey: 'gpt-5.6-luna',
-          litellmKeys: ['gpt-5.6-luna', 'openai/gpt-5.6-luna', 'global.openai.gpt-5.6-luna'],
-        },
-        {
-          ourKey: 'gpt-5.6-cyber',
-          litellmKeys: ['gpt-5.6-cyber', 'openai/gpt-5.6-cyber'],
-        },
-        {
-          ourKey: 'gpt-5.5-pro',
-          litellmKeys: ['gpt-5.5-pro', 'openai/gpt-5.5-pro'],
-        },
-        {
-          ourKey: 'gpt-5.5-cyber',
-          litellmKeys: ['gpt-5.5-cyber', 'openai/gpt-5.5-cyber', 'gpt-5.5-cyber-preview'],
-        },
-        {
-          ourKey: 'gpt-5.5',
-          litellmKeys: ['gpt-5.5', 'openai/gpt-5.5'],
-        },
-        {
-          ourKey: 'gpt-5.4-pro',
-          litellmKeys: ['gpt-5.4-pro', 'openai/gpt-5.4-pro'],
-        },
-        {
-          ourKey: 'gpt-5.4',
-          litellmKeys: ['gpt-5.4', 'openai/gpt-5.4'],
-        },
-        {
-          ourKey: 'gpt-5.4-mini',
-          litellmKeys: ['gpt-5.4-mini', 'openai/gpt-5.4-mini'],
-        },
-        {
-          ourKey: 'gpt-5.4-nano',
-          litellmKeys: ['gpt-5.4-nano', 'openai/gpt-5.4-nano'],
-        },
-        {
-          ourKey: 'gpt-5.3-codex',
-          litellmKeys: ['gpt-5.3-codex', 'openai/gpt-5.3-codex', 'gpt-5.3-chat-latest'],
-        },
-        {
-          ourKey: 'gpt-5.2-pro',
-          litellmKeys: ['gpt-5.2-pro', 'openai/gpt-5.2-pro'],
-        },
-        {
-          ourKey: 'gpt-5.2-codex',
-          litellmKeys: ['gpt-5.2-codex', 'openai/gpt-5.2-codex', 'gpt-5.2', 'openai/gpt-5.2'],
-        },
-        {
-          ourKey: 'gpt-5.1-codex',
-          litellmKeys: ['gpt-5.1-codex', 'openai/gpt-5.1-codex', 'gpt-5.1-codex-max', 'gpt-5.1'],
-        },
-        {
-          ourKey: 'gpt-5-pro',
-          litellmKeys: ['gpt-5-pro', 'openai/gpt-5-pro'],
-        },
-        {
-          ourKey: 'gpt-5-codex',
-          litellmKeys: ['gpt-5-codex', 'openai/gpt-5-codex'],
-        },
-        {
-          ourKey: 'gpt-5',
-          litellmKeys: ['gpt-5', 'openai/gpt-5'],
-        },
-        {
-          ourKey: 'gpt-5-mini',
-          litellmKeys: ['gpt-5-mini', 'openai/gpt-5-mini', 'gpt-5.1-codex-mini'],
-        },
-        {
-          ourKey: 'gpt-5-nano',
-          litellmKeys: ['gpt-5-nano', 'openai/gpt-5-nano'],
-        },
-        {
-          ourKey: 'gpt-4.1',
-          litellmKeys: ['gpt-4.1', 'openai/gpt-4.1'],
-        },
-        {
-          ourKey: 'o3-pro',
-          litellmKeys: ['o3-pro', 'openai/o3-pro'],
-        },
-        {
-          ourKey: 'o3',
-          litellmKeys: ['o3', 'openai/o3'],
-        },
-        {
-          ourKey: 'o3-mini',
-          litellmKeys: ['o3-mini', 'openai/o3-mini'],
-        },
-        {
-          ourKey: 'o4-mini',
-          litellmKeys: ['o4-mini', 'openai/o4-mini'],
-        },
-        {
-          ourKey: 'claude-sonnet-5-5',
-          litellmKeys: ['claude-sonnet-5-5', 'anthropic/claude-sonnet-5-5'],
-        },
-        {
-          ourKey: 'gpt-oss-120b',
-          litellmKeys: ['gpt-oss-120b', 'openai/gpt-oss-120b', 'groq/openai/gpt-oss-120b'],
-        },
-      ];
-
-      for (const { ourKey, litellmKeys } of mapping) {
-        for (const lk of litellmKeys) {
-          const entry = litellm[lk];
-          if (
-            entry &&
-            typeof entry.input_cost_per_token === 'number' &&
-            typeof entry.output_cost_per_token === 'number'
-          ) {
-            const existing = candidateModels[ourKey];
-            if (!existing) break;
-            const inputPer1M = round4(entry.input_cost_per_token * 1_000_000);
-            const outputPer1M = round4(entry.output_cost_per_token * 1_000_000);
-            const cacheReadPer1M =
-              typeof entry.cache_read_input_token_cost === 'number'
-                ? round4(entry.cache_read_input_token_cost * 1_000_000)
-                : existing.provider === 'openai'
-                  ? existing.cacheRead
-                  : round4(inputPer1M * (existing.provider === 'anthropic' ? 0.1 : 0.25));
-            const cacheWritePer1M =
-              typeof entry.cache_creation_input_token_cost === 'number' && entry.cache_creation_input_token_cost > 0
-                ? round4(entry.cache_creation_input_token_cost * 1_000_000)
-                : existing.provider === 'google' || existing.provider === 'openai'
-                  ? inputPer1M
-                  : existing.cacheWrite;
-
-            const longContext = extractLiteLlmLongContextTier(
-              entry,
-              existing.provider,
-              inputPer1M,
-              cacheReadPer1M
-            );
-
-            const nextRate: ModelRate =
-              existing.provider === 'google'
-                ? buildGooglePromoRate(ourKey, existing, inputPer1M, outputPer1M, cacheReadPer1M, cacheWritePer1M)
-                : {
-                    ...existing,
-                    input: inputPer1M,
-                    output: outputPer1M,
-                    cacheRead: cacheReadPer1M,
-                    cacheWrite: cacheWritePer1M,
-                  };
-            if (longContext) {
-              nextRate.longContext = longContext;
-            } else {
-              delete nextRate.longContext;
-            }
-            candidateModels[ourKey] = nextRate;
-            litellmApplied = true;
-            break;
-          }
-        }
+        litellmPayload = await readResponseJsonBounded<Record<string, any>>(res, MAX_LITELLM_PRICING_BYTES);
       }
+    } catch {
+      // Offline or LiteLLM unreachable
     }
-  } catch {
-    // Offline fallback: keep local ledger intact
-  }
 
-      // 3. Derive composite Orchestrator rates dynamically from live Planner (Neon/Carbon/Argon) + Executor (Hydrogen) rates
-      const hydrogenRate = candidateModels['gemini-4-hydrogen'];
-      if (hydrogenRate) {
-        if (candidateModels['gemini-4-neon'] && candidateModels['orchestrator-neon']) {
-          candidateModels['orchestrator-neon'] = deriveOrchestratorRate(
-            'Neon',
-            candidateModels['gemini-4-neon'],
-            hydrogenRate,
-            candidateModels['orchestrator-neon']
-          );
-        }
-        if (candidateModels['gemini-4-carbon'] && candidateModels['orchestrator-carbon']) {
-          candidateModels['orchestrator-carbon'] = deriveOrchestratorRate(
-            'Carbon',
-            candidateModels['gemini-4-carbon'],
-            hydrogenRate,
-            candidateModels['orchestrator-carbon']
-          );
-        }
-        if (candidateModels['gemini-4-argon'] && candidateModels['orchestrator-argon']) {
-          candidateModels['orchestrator-argon'] = deriveOrchestratorRate(
-            'Argon',
-            candidateModels['gemini-4-argon'],
-            hydrogenRate,
-            candidateModels['orchestrator-argon']
-          );
-        }
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (!force && current.openRouterEtag) {
+        headers['If-None-Match'] = current.openRouterEtag;
       }
+      const res = await fetch(OPENROUTER_MODELS_URL, { headers, signal: AbortSignal.timeout(6000) });
+      if (res.status === 304) {
+        openRouterCallSucceeded = true;
+        openRouterNotModified = true;
+      } else if (res.ok) {
+        openRouterCallSucceeded = true;
+        const etag = res.headers.get('etag');
+        if (etag) nextOpenRouterEtag = etag;
+        openRouterPayload = await readResponseJsonBounded<unknown>(res, MAX_OPENROUTER_MODELS_BYTES);
+      }
+    } catch {
+      // Offline or OpenRouter unreachable
+    }
 
-      const nowIso = new Date().toISOString();
-      if (ratesDiffer(latestSnapshot.models, candidateModels)) {
-        const nowMs = Date.parse(nowIso);
-        let minPromoExpiryIso: string | null = null;
-        for (const [k, prevRate] of Object.entries(latestSnapshot.models)) {
-          if (prevRate.isPromo && prevRate.promoEnd && !candidateModels[k]?.isPromo) {
-            const endMs = Date.parse(prevRate.promoEnd);
-            if (!Number.isNaN(endMs) && endMs <= nowMs) {
-              const postExpiryIso = new Date(endMs + 1).toISOString();
-              if (!minPromoExpiryIso || postExpiryIso > minPromoExpiryIso) {
-                minPromoExpiryIso = postExpiryIso;
-              }
+    if (litellmPayload || openRouterPayload) {
+      const mergedDiscovery = mergeDiscoveredCatalog(
+        candidateModels,
+        {
+          litellm: litellmPayload,
+          openRouter: openRouterPayload,
+          repoKeysHandled,
+        },
+        syncStartIso
+      );
+      candidateModels = mergedDiscovery.models;
+      if (litellmPayload && mergedDiscovery.updatedAny) litellmApplied = true;
+      if (openRouterPayload && mergedDiscovery.updatedAny) openRouterApplied = true;
+    } else if (repoApplied) {
+      deriveCompositeModelRates(candidateModels);
+    }
+
+    const nowIso = new Date().toISOString();
+    if (ratesDiffer(latestSnapshot.models, candidateModels)) {
+      const nowMs = Date.parse(nowIso);
+      let minPromoExpiryIso: string | null = null;
+      for (const [k, prevRate] of Object.entries(latestSnapshot.models)) {
+        if (prevRate.isPromo && prevRate.promoEnd && !candidateModels[k]?.isPromo) {
+          const endMs = Date.parse(prevRate.promoEnd);
+          if (!Number.isNaN(endMs) && endMs <= nowMs) {
+            const postExpiryIso = new Date(endMs + 1).toISOString();
+            if (!minPromoExpiryIso || postExpiryIso > minPromoExpiryIso) {
+              minPromoExpiryIso = postExpiryIso;
             }
           }
         }
+      }
 
-        const remoteIso = remoteUpdatedAt ? `${remoteUpdatedAt}T00:00:00.000Z` : null;
-        let effectiveFrom = nowIso;
-        if (repoApplied && !litellmApplied && remoteIso && remoteIso > latestSnapshot.effectiveFrom) {
-          effectiveFrom = remoteIso;
-        } else if (litellmApplied) {
-          const commitIso = await fetchLiteLlmLastCommitIso();
-          const lowerBound =
-            previousSyncCheckedAt && previousSyncCheckedAt > latestSnapshot.effectiveFrom
-              ? previousSyncCheckedAt
-              : latestSnapshot.effectiveFrom;
-          if (commitIso && commitIso > lowerBound && commitIso <= nowIso) {
-            effectiveFrom = commitIso;
-          }
+      const remoteIso = remoteUpdatedAt ? `${remoteUpdatedAt}T00:00:00.000Z` : null;
+      let effectiveFrom = nowIso;
+      if (repoApplied && !litellmApplied && remoteIso && remoteIso > latestSnapshot.effectiveFrom) {
+        effectiveFrom = remoteIso;
+      } else if (litellmApplied) {
+        const commitIso = await fetchLiteLlmLastCommitIso();
+        const lowerBound =
+          previousSyncCheckedAt && previousSyncCheckedAt > latestSnapshot.effectiveFrom
+            ? previousSyncCheckedAt
+            : latestSnapshot.effectiveFrom;
+        if (commitIso && commitIso > lowerBound && commitIso <= nowIso) {
+          effectiveFrom = commitIso;
         }
-        if (minPromoExpiryIso && effectiveFrom < minPromoExpiryIso) {
-          effectiveFrom = minPromoExpiryIso;
-        }
-        current.history = current.history || [];
-        current.history.push({
-          effectiveFrom,
-          source: 'official-sync',
-          models: candidateModels,
-        });
-        current.history.sort((a, b) => (a.effectiveFrom > b.effectiveFrom ? 1 : -1));
+      }
+      if (minPromoExpiryIso && effectiveFrom < minPromoExpiryIso) {
+        effectiveFrom = minPromoExpiryIso;
+      }
+
+      current.history = current.history || [];
+      current.history.push({
+        effectiveFrom,
+        source: 'official-sync',
+        models: candidateModels,
+      });
+      current.history.sort((a, b) => (a.effectiveFrom > b.effectiveFrom ? 1 : -1));
+      current.models = structuredClone(candidateModels);
+      current.updatedAt =
+        remoteUpdatedAt && repoApplied && !litellmApplied ? remoteUpdatedAt : effectiveFrom.slice(0, 10);
+      if (litellmCallSucceeded || openRouterCallSucceeded) {
+        current.lastSyncCheckedAt = nowIso;
+      }
+      if (nextLitellmEtag) current.litellmEtag = nextLitellmEtag;
+      if (nextRepoEtag) current.repoPricingEtag = nextRepoEtag;
+      if (nextOpenRouterEtag) current.openRouterEtag = nextOpenRouterEtag;
+      cachedPricing = current;
+      saveUserLedger(current);
+      clearUnresolvedModels();
+      return { updated: true, effectiveFrom };
+    }
+
+    if (repoCallSucceeded || litellmCallSucceeded || openRouterCallSucceeded) {
+      if (litellmCallSucceeded || openRouterCallSucceeded) {
+        current.lastSyncCheckedAt = nowIso;
+      }
+      if (nextLitellmEtag) current.litellmEtag = nextLitellmEtag;
+      if (nextRepoEtag) current.repoPricingEtag = nextRepoEtag;
+      if (nextOpenRouterEtag) current.openRouterEtag = nextOpenRouterEtag;
+      if (openRouterApplied || litellmApplied || repoApplied) {
         current.models = structuredClone(candidateModels);
-        current.updatedAt = remoteUpdatedAt && repoApplied && !litellmApplied ? remoteUpdatedAt : effectiveFrom.slice(0, 10);
-        if (litellmCallSucceeded) {
-          current.lastSyncCheckedAt = nowIso;
+        if (current.history && current.history.length > 0) {
+          current.history[current.history.length - 1].models = structuredClone(candidateModels);
         }
-        if (nextLitellmEtag) current.litellmEtag = nextLitellmEtag;
-        if (nextRepoEtag) current.repoPricingEtag = nextRepoEtag;
-        cachedPricing = current;
-        saveUserLedger(current);
-        return { updated: true, effectiveFrom };
       }
-
-      if (repoCallSucceeded || litellmCallSucceeded) {
-        if (litellmCallSucceeded) {
-          current.lastSyncCheckedAt = nowIso;
-        }
-        if (nextLitellmEtag) current.litellmEtag = nextLitellmEtag;
-        if (nextRepoEtag) current.repoPricingEtag = nextRepoEtag;
-        cachedPricing = current;
-        saveUserLedger(current);
-      }
-
-      return { updated: false, notModified: repoNotModified && litellmNotModified };
-    } finally {
-      releasePricingSyncLock();
+      cachedPricing = current;
+      saveUserLedger(current);
+      clearUnresolvedModels();
     }
+
+    return {
+      updated: false,
+      notModified: repoNotModified && litellmNotModified && (openRouterNotModified || !openRouterCallSucceeded),
+    };
+  } finally {
+    releasePricingSyncLock();
   }
+}
 
 export interface OrchestratorDescriptor {
-  key: 'orchestrator-neon' | 'orchestrator-carbon' | 'orchestrator-argon';
-  label: 'Orchestrator (Neon)' | 'Orchestrator (Carbon)' | 'Orchestrator (Argon)';
-  plannerFamily: 'neon' | 'carbon' | 'argon';
-  plannerModelKey: 'gemini-4-neon' | 'gemini-4-carbon' | 'gemini-4-argon';
+  key: string;
+  label: string;
+  plannerFamily: string;
+  plannerModelKey: string;
 }
 
 export function inferOrchestratorFromPlannerModel(
-  rawOrNormalizedModel: string | undefined | null
+  rawOrNormalizedModel: string | undefined | null,
+  pricing: PricingConfig = loadPricing()
 ): OrchestratorDescriptor | null {
   if (!rawOrNormalizedModel) return null;
   const s = rawOrNormalizedModel.trim().toLowerCase();
   if (!s) return null;
-  if (s.includes('neon')) {
+
+  const stripped = stripModelQualifiers(canonicalizeModelId(s));
+  const compositeEntries = Object.entries(pricing.models).filter(
+    ([key, rate]) => key.startsWith('orchestrator-') && Boolean(rate.composite?.plannerKey)
+  );
+
+  for (const [orchKey, orchRate] of compositeEntries) {
+    const plannerKey = orchRate.composite!.plannerKey;
+    const family = orchKey.slice('orchestrator-'.length);
+    if (
+      s === orchKey ||
+      stripped === orchKey ||
+      stripped === plannerKey ||
+      (family && s.includes(family))
+    ) {
+      return {
+        key: orchKey,
+        label: orchRate.label,
+        plannerFamily: family,
+        plannerModelKey: plannerKey,
+      };
+    }
+  }
+
+  const dynamicOrchMatch = rawOrNormalizedModel.trim().match(/orchestrator\s*\(([^)]+)\)/i);
+  if (dynamicOrchMatch) {
+    const rawName = dynamicOrchMatch[1].trim();
+    const family = canonicalizeModelId(rawName);
+    if (family) {
+      const matchedPlanner = matchCatalogModelKey(`gemini-${family}`, pricing.models);
+      return {
+        key: `orchestrator-${family}`,
+        label: `Orchestrator (${rawName})`,
+        plannerFamily: family,
+        plannerModelKey: matchedPlanner || `gemini-${family}`,
+      };
+    }
+  }
+
+  if (s.includes('orchestrator') && compositeEntries.length > 0) {
+    const [orchKey, orchRate] = compositeEntries[0];
     return {
-      key: 'orchestrator-neon',
-      label: 'Orchestrator (Neon)',
-      plannerFamily: 'neon',
-      plannerModelKey: 'gemini-4-neon',
+      key: orchKey,
+      label: orchRate.label,
+      plannerFamily: orchKey.slice('orchestrator-'.length),
+      plannerModelKey: orchRate.composite!.plannerKey,
     };
   }
-  if (s.includes('argon')) {
-    return {
-      key: 'orchestrator-argon',
-      label: 'Orchestrator (Argon)',
-      plannerFamily: 'argon',
-      plannerModelKey: 'gemini-4-argon',
-    };
-  }
-  if (s.includes('carbon') || s.includes('orchestrator')) {
-    return {
-      key: 'orchestrator-carbon',
-      label: 'Orchestrator (Carbon)',
-      plannerFamily: 'carbon',
-      plannerModelKey: 'gemini-4-carbon',
-    };
-  }
+
   return null;
 }
 
 export function parseOrchestratorSettingModel(
-  rawSettingModel: string | undefined | null
+  rawSettingModel: string | undefined | null,
+  pricing: PricingConfig = loadPricing()
 ): OrchestratorDescriptor | null {
   if (!rawSettingModel || !rawSettingModel.toLowerCase().includes('orchestrator')) {
     return null;
   }
-  return inferOrchestratorFromPlannerModel(rawSettingModel);
+  return inferOrchestratorFromPlannerModel(rawSettingModel, pricing);
 }
+
+export function getOrchestratorExecutorKeys(pricing: PricingConfig = loadPricing()): Set<string> {
+  const keys = new Set<string>();
+  for (const rate of Object.values(pricing.models)) {
+    if (rate.composite?.executorKey) {
+      keys.add(rate.composite.executorKey);
+    }
+  }
+  return keys;
+}
+
+const SOURCE_TO_PROVIDER: Record<ToolSource, string> = {
+  antigravity: 'google',
+  claude: 'anthropic',
+  codex: 'openai',
+};
 
 export function getDefaultModelForSource(source: ToolSource, pricing: PricingConfig): string {
   const fromConfig = pricing.defaults?.[source];
   if (fromConfig && pricing.models[fromConfig]) return fromConfig;
-  if (source === 'claude') return 'claude-sonnet-4';
-  if (source === 'codex') {
-    if (pricing.models['gpt-6.2-sol']) return 'gpt-6.2-sol';
-    if (pricing.models['gpt-5.3-codex']) return 'gpt-5.3-codex';
-    return 'gpt-5';
+  const expectedProvider = SOURCE_TO_PROVIDER[source];
+  for (const [key, rate] of Object.entries(pricing.models)) {
+    if (rate.provider === expectedProvider && !rate.composite) {
+      return key;
+    }
   }
-  return 'gemini-4-argon';
+  const firstKey = Object.keys(pricing.models)[0];
+  return firstKey || fromConfig || '';
 }
 
 export function resolveModelKey(
@@ -1368,169 +1111,32 @@ export function resolveModelKey(
     return cleaned;
   }
 
-  const pick = (key: string) => (pricing.models[key] ? key : defaultKey);
-
-  if (cleaned.includes('gpt-oss') || cleaned.includes('oss-120b')) {
-    return pick('gpt-oss-120b');
+  const catalogMatch = matchCatalogModelKey(cleaned, pricing.models);
+  if (catalogMatch) {
+    return catalogMatch;
   }
 
-  // OpenAI GPT-6.2 family (Astra, Sol, + future variants)
-  if (/gpt[-_\s]?6[.\-_]2/.test(cleaned)) {
-    if (cleaned.includes('astra')) return pick('gpt-6.2-astra');
-    if (cleaned.includes('cyber')) return pick('gpt-6-cyber');
-    if (cleaned.includes('terra')) return pick('gpt-6.1-terra');
-    if (cleaned.includes('luna')) return pick('gpt-6-luna');
-    return pick('gpt-6.2-sol');
-  }
-  // OpenAI GPT-6.1 family (Sol, Terra, + future variants)
-  if (/gpt[-_\s]?6[.\-_]1/.test(cleaned)) {
-    if (cleaned.includes('terra')) return pick('gpt-6.1-terra');
-    if (cleaned.includes('astra')) return pick('gpt-6.2-astra');
-    if (cleaned.includes('cyber')) return pick('gpt-6-cyber');
-    if (cleaned.includes('luna')) return pick('gpt-6-luna');
-    return pick('gpt-6.1-sol');
-  }
-  // OpenAI GPT-6 family (Astra, Sol, Luna, Cyber, Rosalind, + generic GPT-6.x)
-  if (/gpt[-_\s]?6(?:$|[^0-9])/.test(cleaned)) {
-    if (cleaned.includes('cyber')) return pick('gpt-6-cyber');
-    if (cleaned.includes('rosalind')) return pick('gpt-6-rosalind');
-    if (cleaned.includes('astra')) return pick('gpt-6-astra');
-    if (cleaned.includes('terra')) return pick('gpt-6.1-terra');
-    if (cleaned.includes('luna')) return pick('gpt-6-luna');
-    return pick('gpt-6-sol');
-  }
-  // OpenAI GPT-5.6 family (Sol, Terra, Luna, Cyber, + Daybreak Blue 5.6)
-  if (/gpt[-_\s]?(?:daybreak[-_\s]?blue[-_\s]?)?5[.\-_]6/.test(cleaned)) {
-    if (cleaned.includes('cyber')) return pick('gpt-5.6-cyber');
-    if (cleaned.includes('luna')) return pick('gpt-5.6-luna');
-    if (cleaned.includes('terra')) return pick('gpt-5.6-terra');
-    return pick('gpt-5.6-sol');
-  }
-  // OpenAI GPT-5.5 family (Pro, Cyber, Standard)
-  if (/gpt[-_\s]?5[.\-_]5/.test(cleaned)) {
-    if (cleaned.includes('cyber')) return pick('gpt-5.5-cyber');
-    if (cleaned.includes('pro')) return pick('gpt-5.5-pro');
-    return pick('gpt-5.5');
-  }
-  // OpenAI GPT-5.4 family (Pro, Nano, Mini, Standard)
-  if (/gpt[-_\s]?5[.\-_]4/.test(cleaned)) {
-    if (cleaned.includes('pro')) return pick('gpt-5.4-pro');
-    if (cleaned.includes('nano')) return pick('gpt-5.4-nano');
-    if (cleaned.includes('mini')) return pick('gpt-5.4-mini');
-    return pick('gpt-5.4');
-  }
-  // OpenAI GPT-5.3 family (Codex, Spark, Chat)
-  if (/gpt[-_\s]?5[.\-_]3/.test(cleaned) || (cleaned.includes('5.3') && cleaned.includes('codex'))) {
-    return pick('gpt-5.3-codex');
-  }
-  // OpenAI GPT-5.2 family (Pro, Codex, Standard)
-  if (/gpt[-_\s]?5[.\-_]2/.test(cleaned) || (cleaned.includes('5.2') && cleaned.includes('codex'))) {
-    if (cleaned.includes('pro')) return pick('gpt-5.2-pro');
-    return pick('gpt-5.2-codex');
-  }
-  // OpenAI GPT-5.1 family (Codex Mini, Codex Max, Codex, Standard)
-  if (/gpt[-_\s]?5[.\-_]1/.test(cleaned) || (cleaned.includes('5.1') && cleaned.includes('codex'))) {
-    if (cleaned.includes('mini')) return pick('gpt-5-mini');
-    if (cleaned.includes('nano')) return pick('gpt-5-nano');
-    return pick('gpt-5.1-codex');
-  }
-  // OpenAI GPT-5 family (Pro, Nano, Mini, Codex, Standard)
-  if (/gpt[-_\s]?5(?:$|[^0-9])/.test(cleaned)) {
-    if (cleaned.includes('pro')) return pick('gpt-5-pro');
-    if (cleaned.includes('nano')) return pick('gpt-5-nano');
-    if (cleaned.includes('mini')) return pick('gpt-5-mini');
-    if (cleaned.includes('codex')) return pick('gpt-5-codex');
-    return pick('gpt-5');
-  }
-  // Bare codex aliases (codex-mini-latest, codex)
-  if (cleaned.includes('codex')) {
-    if (cleaned.includes('mini')) return pick('gpt-5-mini');
-    return pick('gpt-5-codex');
-  }
-  if (/gpt[-_\s]?4[.\-_]1/.test(cleaned) || cleaned.includes('gpt-4o')) {
-    return pick('gpt-4.1');
-  }
-  if (/(?:^|[^a-z0-9])o4[-_.\s]?mini/.test(cleaned)) {
-    return pick('o4-mini');
-  }
-  if (/(?:^|[^a-z0-9])o3[-_.\s]?pro/.test(cleaned)) {
-    return pick('o3-pro');
-  }
-  if (/(?:^|[^a-z0-9])o3[-_.\s]?mini/.test(cleaned)) {
-    return pick('o3-mini');
-  }
-  if (/(?:^|[^a-z0-9])o3(?:$|[^0-9])/.test(cleaned)) {
-    return pick('o3');
-  }
+  recordUnresolvedModel(rawModel);
 
-  if (cleaned.includes('opus')) {
-    if (/(?:^|[^0-9])5[-_.\s]?[5-9](?:$|[^0-9])/.test(cleaned) && pricing.models['claude-opus-5-5']) {
-      return 'claude-opus-5-5';
+  const inferredProvider = inferProviderFamily(canonicalizeModelId(cleaned));
+  if (inferredProvider) {
+    if (pricing.models[defaultKey]?.provider === inferredProvider) {
+      return defaultKey;
     }
-    if (
-      (/(?:^|[^0-9])4[-_.\s]?[5-9](?:$|[^0-9])/.test(cleaned) ||
-        /(?:^|[^0-9])5(?:\.0)?(?:$|[^0-9])/.test(cleaned)) &&
-      pricing.models['claude-opus-4-5']
-    ) {
-      return 'claude-opus-4-5';
+    const matchedSource = (Object.entries(SOURCE_TO_PROVIDER) as Array<[ToolSource, string]>).find(
+      ([, prov]) => prov === inferredProvider
+    )?.[0];
+    if (matchedSource) {
+      const sourceDefault = pricing.defaults?.[matchedSource];
+      if (sourceDefault && pricing.models[sourceDefault]) {
+        return sourceDefault;
+      }
     }
-    if (/(?:^|[^0-9])3(?:[-_.\s]?0)?(?:$|[^0-9])/.test(cleaned)) {
-      return 'claude-3-opus';
+    for (const [key, rate] of Object.entries(pricing.models)) {
+      if (rate.provider === inferredProvider && !rate.composite) {
+        return key;
+      }
     }
-    if (/(?:^|[^0-9])4(?:[-_.\s]?[01])?(?:$|[^0-9])/.test(cleaned)) {
-      return 'claude-opus-4';
-    }
-    return pricing.models['claude-opus-4-5'] ? 'claude-opus-4-5' : 'claude-opus-4';
-  }
-  if (cleaned.includes('haiku')) {
-    return cleaned.includes('4') ? 'claude-haiku-4' : 'claude-3-5-haiku';
-  }
-  if (cleaned.includes('sonnet')) {
-    if (/(?:^|[^0-9])5[-_.\s]?[5-9](?:$|[^0-9])/.test(cleaned) && pricing.models['claude-sonnet-5-5']) {
-      return 'claude-sonnet-5-5';
-    }
-    if (cleaned.includes('3-5') || cleaned.includes('3.5')) return 'claude-3-5-sonnet';
-    if (cleaned.includes('3-7') || cleaned.includes('3.7')) return 'claude-3-7-sonnet';
-    return 'claude-sonnet-4';
-  }
-
-  if (cleaned.includes('orchestrator')) {
-    if (cleaned.includes('neon') && pricing.models['orchestrator-neon']) {
-      return 'orchestrator-neon';
-    }
-    if (cleaned.includes('argon') && pricing.models['orchestrator-argon']) {
-      return 'orchestrator-argon';
-    }
-    return pricing.models['orchestrator-carbon'] ? 'orchestrator-carbon' : defaultKey;
-  }
-  if (cleaned.includes('neon')) {
-    return pricing.models['gemini-4-neon'] ? 'gemini-4-neon' : defaultKey;
-  }
-  if (cleaned.includes('hydrogen')) {
-    return pricing.models['gemini-4-hydrogen'] ? 'gemini-4-hydrogen' : defaultKey;
-  }
-  if (cleaned.includes('carbon')) {
-    return pricing.models['gemini-4-carbon'] ? 'gemini-4-carbon' : defaultKey;
-  }
-  if (
-    cleaned.includes('argon') ||
-    cleaned.includes('ultra') ||
-    cleaned.includes('gemini 4') ||
-    cleaned.includes('gemini-4')
-  ) {
-    return 'gemini-4-argon';
-  }
-  if (cleaned.includes('flash-lite') || cleaned.includes('flash_lite') || cleaned.includes('lite')) {
-    return 'gemini-flash-lite';
-  }
-  if (cleaned.includes('flash')) {
-    if (cleaned.includes('3.8') || cleaned.includes('3-8') || cleaned.includes('high')) {
-      return 'gemini-3.8-flash';
-    }
-    return 'gemini-2.5-flash';
-  }
-  if (cleaned.includes('pro') || cleaned.includes('gemini')) {
-    return 'gemini-pro';
   }
 
   return defaultKey;
@@ -1551,10 +1157,6 @@ export function isPromoActive(
   return true;
 }
 
-/**
- * Resolves the exact ModelRate that was active at `turnTimestamp`.
- * Tokens consumed before a price change continue to use the historical rate active at that time.
- */
 export function getHistoricalRate(
   normalizedModel: string,
   source: ToolSource,
@@ -1568,25 +1170,35 @@ export function getHistoricalRate(
     pricing.models[normalizedModel] ?? pricing.models[fallbackKey];
 
   if (history && history.length > 0 && turnTimestamp) {
+    const turnMs = Date.parse(turnTimestamp);
     let activeSnapshot = history[0];
     for (const snap of history) {
-      if (snap.effectiveFrom <= turnTimestamp) {
+      const snapMs = Date.parse(snap.effectiveFrom);
+      const isBeforeOrAt =
+        !Number.isNaN(turnMs) && !Number.isNaN(snapMs)
+          ? snapMs <= turnMs
+          : snap.effectiveFrom <= turnTimestamp;
+      if (isBeforeOrAt) {
         activeSnapshot = snap;
       } else {
         break;
       }
     }
-    const historicalRate =
-      activeSnapshot.models[normalizedModel] ?? activeSnapshot.models[fallbackKey];
+    let historicalRate = activeSnapshot.models[normalizedModel];
+    if (!historicalRate && pricing.models[normalizedModel]) {
+      const earliestForModel = history.find((snap) => Boolean(snap.models[normalizedModel]));
+      historicalRate = earliestForModel?.models[normalizedModel] ?? pricing.models[normalizedModel];
+    }
+    if (!historicalRate) {
+      historicalRate = activeSnapshot.models[fallbackKey];
+    }
     if (historicalRate) {
       baseRate = historicalRate;
     }
   }
 
-  // Verify promo dates: discount applies ONLY during the promotional window (never fall back to Date.now() if missing)
   const promoApplies = Boolean(turnTimestamp) && isPromoActive(baseRate, turnTimestamp);
   if (baseRate.isPromo && !promoApplies) {
-    // Revert to non-discounted standard rate for tokens consumed outside the promo period
     return {
       ...baseRate,
       isPromo: false,
@@ -1690,7 +1302,6 @@ function formatDisplayModel(raw: string, fallbackLabel: string): string {
   if (trimmed.length > 42) return fallbackLabel;
   if (trimmed.startsWith('Gemini ') || trimmed.startsWith('Orchestrator (')) return trimmed;
 
-  // Avoid misinterpreting 'gpt-5.1-codex-max' model name as an effort suffix
   if (/codex[-_\s]?max$/i.test(trimmed)) return fallbackLabel;
 
   const effortMatch = trimmed.match(/(?:[-_\s]+|\()(max|xhigh|high|medium|low|minimal)\)?$/i);

@@ -16,7 +16,6 @@ function resolveHooksHomeDir(): string | null {
   if (process.env.BURNRATE_HOOKS_HOME) {
     return path.resolve(process.env.BURNRATE_HOOKS_HOME);
   }
-  // Never mutate real user home tool configs during isolated test sandboxes
   if (process.env.BURNRATE_GEMINI_DIR || process.env.BURNRATE_CLAUDE_DIR || process.env.BURNRATE_CODEX_DIR) {
     return null;
   }
@@ -200,7 +199,6 @@ const CLAUDE_HOOK_EVENTS = [
   { event: 'SessionEnd', timeout: 5 },
 ] as const;
 
-// Codex CLI clamps SessionEnd timeout to 3s max (SESSION_END_MAX_TIMEOUT_SEC = 3)
 const CODEX_HOOK_EVENTS = [
   { event: 'Stop', timeout: 5 },
   { event: 'SubagentStop', timeout: 5 },
@@ -275,7 +273,6 @@ function installCodexHook(homeDir: string, command: string): boolean {
     try {
       const parsed = JSON.parse(fs.readFileSync(hooksPath, 'utf-8'));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        // Codex HooksFile uses #[serde(deny_unknown_fields)] — preserve only valid keys (description, hooks)
         if (typeof parsed.description === 'string') {
           hooksFileObj.description = parsed.description;
         }
@@ -313,7 +310,6 @@ export function uninstallAutoArchiveHooks(): void {
   const homeDir = resolveHooksHomeDir();
   if (!homeDir) return;
 
-  // 1. Clean Antigravity hooks.json
   const agyHooksPath = path.join(homeDir, '.gemini', 'config', 'hooks.json');
   if (fs.existsSync(agyHooksPath)) {
     try {
@@ -327,7 +323,6 @@ export function uninstallAutoArchiveHooks(): void {
     }
   }
 
-  // 2. Clean Claude settings.json
   const claudeSettingsPath = path.join(homeDir, '.claude', 'settings.json');
   if (fs.existsSync(claudeSettingsPath)) {
     try {
@@ -360,7 +355,6 @@ export function uninstallAutoArchiveHooks(): void {
     }
   }
 
-  // 3. Clean Codex hooks.json
   const codexHooksPath = path.join(resolveCodexDir(homeDir), 'hooks.json');
   if (fs.existsSync(codexHooksPath)) {
     try {
