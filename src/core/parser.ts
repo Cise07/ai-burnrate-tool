@@ -28,6 +28,7 @@ import type {
   BurnrateSnapshot,
   PricingConfig,
   SessionStats,
+  SessionSurface,
   ToolSource,
   UsageTurn,
 } from './types.js';
@@ -52,6 +53,7 @@ interface StaleSummaryRecord {
 interface AntigravityMetadata {
   titles: Map<string, string>;
   workspaces: Map<string, string>;
+  surfaces: Map<string, SessionSurface>;
   parentIds: Map<string, string>;
   agentNames: Map<string, string>;
   stepCounts: Map<string, number>;
@@ -60,6 +62,26 @@ interface AntigravityMetadata {
   allActiveConversationFileIds: Set<string>;
   activeConversationFiles: Map<string, string>;
   staleSummaries: Map<string, StaleSummaryRecord>;
+}
+
+function detectAntigravitySurfaceFromPath(filePath: string | undefined): SessionSurface | undefined {
+  if (!filePath) return undefined;
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  if (/(?:^|\/)antigravity-cli(?:\/|$)/.test(norm)) return 'cli';
+  if (/(?:^|\/)antigravity(?:\/|$)/.test(norm)) return 'app';
+  return undefined;
+}
+
+function detectAntigravitySurfaceFromMeta(
+  appDataDir?: string,
+  sourceField?: string
+): SessionSurface | undefined {
+  const dir = (appDataDir || '').trim().toLowerCase();
+  const src = (sourceField || '').trim().toUpperCase();
+  if (dir === 'antigravity-cli' || src.includes('CLI')) return 'cli';
+  if (dir === 'antigravity') return 'app';
+  if (src && !src.includes('UNKNOWN') && !src.includes('UNSPECIFIED')) return 'app';
+  return undefined;
 }
 
 const ORPHAN_GRACE_MS = 10_000;
@@ -105,6 +127,7 @@ function normalizeIsoTimestamp(raw: string | number | undefined): string {
 function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
   const titles = new Map<string, string>();
   const workspaces = new Map<string, string>();
+  const surfaces = new Map<string, SessionSurface>();
   const parentIds = new Map<string, string>();
   const agentNames = new Map<string, string>();
   const stepCounts = new Map<string, number>();
@@ -152,6 +175,10 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
             if (!activeConversationFiles.has(id)) {
               activeConversationFiles.set(id, path.join(convDir, entry.name));
             }
+            if (!surfaces.has(id)) {
+              const pathSurface = detectAntigravitySurfaceFromPath(appRoot);
+              if (pathSurface) surfaces.set(id, pathSurface);
+            }
           }
         }
       } catch {
@@ -172,25 +199,39 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
           last_modified_time?: string;
           agent_name?: string;
           parent_conversation_id?: string;
+          source?: string;
+          app_data_dir?: string;
         }>;
         try {
           rows = db
             .prepare(
-              'SELECT conversation_id, title, step_count, workspace_uris, last_modified_time, agent_name, parent_conversation_id FROM conversation_summaries'
+              'SELECT conversation_id, title, step_count, workspace_uris, last_modified_time, agent_name, parent_conversation_id, source, app_data_dir FROM conversation_summaries'
             )
             .all();
         } catch {
-          rows = db
-            .prepare(
-              'SELECT conversation_id, title, step_count, workspace_uris, last_modified_time FROM conversation_summaries'
-            )
-            .all();
+          try {
+            rows = db
+              .prepare(
+                'SELECT conversation_id, title, step_count, workspace_uris, last_modified_time, agent_name, parent_conversation_id FROM conversation_summaries'
+              )
+              .all();
+          } catch {
+            rows = db
+              .prepare(
+                'SELECT conversation_id, title, step_count, workspace_uris, last_modified_time FROM conversation_summaries'
+              )
+              .all();
+          }
         }
         store.hasSummaryDb = true;
         for (const row of rows) {
           if (!row.conversation_id) continue;
           const id = row.conversation_id;
           store.summaryIds.add(id);
+          const metaSurface = detectAntigravitySurfaceFromMeta(row.app_data_dir, row.source);
+          if (metaSurface && !surfaces.has(id)) {
+            surfaces.set(id, metaSurface);
+          }
           const title = row.title?.trim() || '';
           if (title && !titles.has(id)) {
             titles.set(id, title);
@@ -313,6 +354,7 @@ function loadAntigravityMetadata(geminiDir: string): AntigravityMetadata {
   return {
     titles,
     workspaces,
+    surfaces,
     parentIds,
     agentNames,
     stepCounts,
@@ -444,6 +486,7 @@ function collectLegacyDeletedSessions(
       sessionId: id,
       sessionTitle: rec.title || id,
       source: 'antigravity',
+      ...(antigravityMeta.surfaces.get(id) ? { surface: antigravityMeta.surfaces.get(id) } : {}),
       workspace: relWs,
       workspaceName: formatWorkspaceName(relWs),
       filePath: '',
@@ -516,6 +559,7 @@ function collectLegacyDeletedSessions(
           sessionId: id,
           sessionTitle: title,
           source: 'antigravity',
+          surface: antigravityMeta.surfaces.get(id) || 'cli',
           workspace: relWs,
           workspaceName: formatWorkspaceName(relWs),
           filePath: '',
@@ -646,7 +690,7 @@ function isOrphanedAntigravitySession(
   }
 
   if (store.hasConversationsDir) {
-    return !store.conversationFileIds.has(sessionId);
+    return !store.conversationFileIds.has(sessionId) && !meta.allActiveConversationFileIds.has(sessionId);
   }
   if (store.hasSummaryDb && store.summaryIds.size > 0) {
     return !store.summaryIds.has(sessionId);
@@ -2061,6 +2105,7 @@ function summarizeSession(params: {
   sessionId: string;
   sessionTitle: string;
   source: ToolSource;
+  surface?: SessionSurface;
   workspace: string;
   filePath: string;
   startedAt: string;
@@ -2116,10 +2161,15 @@ function summarizeSession(params: {
     }
   }
 
+  const resolvedSurface =
+    params.surface ??
+    (params.source === 'antigravity' ? detectAntigravitySurfaceFromPath(params.filePath) : undefined);
+
   return {
     sessionId: params.sessionId,
     sessionTitle: params.sessionTitle,
     source: params.source,
+    ...(resolvedSurface ? { surface: resolvedSurface } : {}),
     workspace: params.workspace,
     workspaceName: formatWorkspaceName(params.workspace),
     filePath: params.filePath,
@@ -2316,6 +2366,7 @@ function stampLatestPromptOrchestratorTurns(
     sessionId: session.sessionId,
     sessionTitle: session.sessionTitle,
     source: session.source,
+    ...(session.surface ? { surface: session.surface } : {}),
     workspace: session.workspace,
     filePath: session.filePath,
     startedAt: session.startedAt,
@@ -2881,6 +2932,7 @@ function mergeSessionsAndSubagents(
         sessionId: base.sessionId,
         sessionTitle: base.sessionTitle,
         source: base.source,
+        ...(base.surface ? { surface: base.surface } : {}),
         workspace: base.workspace,
         filePath: base.filePath,
         startedAt,
@@ -3053,6 +3105,10 @@ export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
       antigravityMeta.workspaces
     );
     if (!parsedSession) continue;
+    const metaSurface = antigravityMeta.surfaces.get(parsedSession.sessionId);
+    if (metaSurface && !parsedSession.surface) {
+      parsedSession.surface = metaSurface;
+    }
     if (isOrphanedAntigravitySession(file, parsedSession.sessionId, antigravityMeta)) {
       if (parsedSession.turns > 0) {
         rawOrphanedDeletedSessions.push(parsedSession);
@@ -3105,6 +3161,7 @@ export function scanAllLogs(forceClearCache = false): BurnrateSnapshot {
         sessionId: id,
         sessionTitle: explicitTitle || id,
         source: 'antigravity',
+        surface: antigravityMeta.surfaces.get(id) ?? detectAntigravitySurfaceFromPath(convFilePath),
         workspace: toRelativeHomePath(resolvedWs),
         filePath: toRelativeHomePath(convFilePath),
         startedAt: startedIso,

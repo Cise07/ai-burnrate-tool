@@ -691,6 +691,7 @@ function sessionMatchesSearchQuery(
     | 'primaryModelLabel'
     | 'sessionId'
     | 'source'
+    | 'surface'
     | 'forkedFromId'
   >,
   turns: UsageTurn[],
@@ -703,6 +704,9 @@ function sessionMatchesSearchQuery(
     session.primaryModelLabel.toLowerCase().includes(query) ||
     session.sessionId.toLowerCase().includes(query) ||
     session.source.toLowerCase().includes(query) ||
+    (session.source === 'antigravity' &&
+      Boolean(session.surface) &&
+      `antigravity ${session.surface}`.includes(query)) ||
     (Boolean(session.forkedFromId) &&
       ('fork'.includes(query) || session.forkedFromId!.toLowerCase().includes(query))) ||
     turns.some(

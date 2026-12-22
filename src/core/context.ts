@@ -1,5 +1,5 @@
 import { getTurnDisplayModel, normalizeWorkspaceKey } from './analytics.js';
-import type { ContextSectionId, PricingConfig, SessionStats, ToolSource, UsageTurn } from './types.js';
+import type { ContextSectionId, PricingConfig, SessionStats, SessionSurface, ToolSource, UsageTurn } from './types.js';
 
 export const DEFAULT_CONTEXT_SECTION_ORDER: ContextSectionId[] = [
   'contextKpis',
@@ -61,6 +61,7 @@ export interface ChatContextItem {
   sessionId: string;
   sessionTitle: string;
   source: ToolSource;
+  surface?: SessionSurface;
   workspace: string;
   workspaceKey: string;
   workspaceName: string;
@@ -423,10 +424,21 @@ export function buildChatContextItem(
   const lastCompactionAt =
     compactionEvents.length > 0 ? compactionEvents[compactionEvents.length - 1].timestamp : null;
 
+  const resolvedSurface: SessionSurface | undefined =
+    session.surface ??
+    (session.source === 'antigravity' && session.filePath
+      ? /(?:^|\/)antigravity-cli(?:\/|$)/i.test(session.filePath.replace(/\\/g, '/'))
+        ? 'cli'
+        : /(?:^|\/)antigravity(?:\/|$)/i.test(session.filePath.replace(/\\/g, '/'))
+          ? 'app'
+          : undefined
+      : undefined);
+
   return {
     sessionId: session.sessionId,
     sessionTitle,
     source: session.source,
+    ...(resolvedSurface ? { surface: resolvedSurface } : {}),
     workspace: session.workspace || 'Global / CLI',
     workspaceKey,
     workspaceName,

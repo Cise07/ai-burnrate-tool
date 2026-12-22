@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { buildChatContextItem } from '../../dist/core/context.js';
 import { scanAllLogs } from '../../dist/core/parser.js';
 import { reconcileSessionLedger } from '../../dist/core/session-ledger.js';
 
@@ -184,5 +185,46 @@ test('reconcileSessionLedger preserves disappeared non-btw subagent turns on act
     assert.equal(parent.turnHistory.length, 2);
     assert.equal(parent.turnHistory[0].subagentId, 'sub-999');
     assert.equal(parent.turnHistory[0].subagentTitle, 'Logo Image Generator');
+  });
+});
+
+test('scanAllLogs and buildChatContextItem distinguish Antigravity CLI vs App surfaces', () => {
+  withIsolatedEnv((tmpDir) => {
+    const cliId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const appId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    const cliRoot = path.join(tmpDir, '.gemini', 'antigravity-cli');
+    const appRoot = path.join(tmpDir, '.gemini', 'antigravity');
+
+    fs.mkdirSync(path.join(cliRoot, 'brain', cliId, '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(cliRoot, 'conversations'), { recursive: true });
+    fs.mkdirSync(path.join(appRoot, 'brain', appId, '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(appRoot, 'conversations'), { recursive: true });
+
+    fs.writeFileSync(path.join(cliRoot, 'conversations', `${cliId}.db`), '');
+    fs.writeFileSync(path.join(appRoot, 'conversations', `${appId}.db`), '');
+
+    const turnLine = `${JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-22T20:00:00Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 1000,
+      cache_read_tokens: 3000,
+      output_tokens: 200,
+    })}\n`;
+
+    fs.writeFileSync(path.join(cliRoot, 'brain', cliId, '.system_generated', 'logs', 'transcript.jsonl'), turnLine);
+    fs.writeFileSync(path.join(appRoot, 'brain', appId, '.system_generated', 'logs', 'transcript.jsonl'), turnLine);
+
+    const snap = scanAllLogs(true);
+    const cliSess = snap.sessions.find((s) => s.sessionId === cliId);
+    const appSess = snap.sessions.find((s) => s.sessionId === appId);
+    assert.equal(cliSess?.surface, 'cli');
+    assert.equal(appSess?.surface, 'app');
+
+    const cliCtx = buildChatContextItem(cliSess, snap.pricing);
+    const appCtx = buildChatContextItem(appSess, snap.pricing);
+    assert.equal(cliCtx.surface, 'cli');
+    assert.equal(appCtx.surface, 'app');
   });
 });

@@ -1,6 +1,7 @@
 import React, { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AppWindow,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -89,6 +90,7 @@ import type {
   DashboardSectionId,
   ModelRate,
   SessionStats,
+  SessionSurface,
   ToolSource,
   UserSettings,
 } from '../core/types';
@@ -387,15 +389,51 @@ function CostShareBarCell({
   );
 }
 
-function ToolBadge({ source, compact = false }: { source: ToolSource; compact?: boolean }) {
+function getWorkspaceAntigravitySurfaces(
+  chats: ReadonlyArray<{ source: ToolSource; surface?: SessionSurface }>
+): Array<SessionSurface | undefined> {
+  const found = new Set<SessionSurface>();
+  let hasAntigravity = false;
+  for (const c of chats) {
+    if (c.source !== 'antigravity') continue;
+    hasAntigravity = true;
+    if (c.surface === 'cli' || c.surface === 'app') found.add(c.surface);
+  }
+  if (!hasAntigravity) return [];
+  if (found.size === 0) return [undefined];
+  const ordered: SessionSurface[] = [];
+  if (found.has('app')) ordered.push('app');
+  if (found.has('cli')) ordered.push('cli');
+  return ordered;
+}
+
+function ToolBadge({
+  source,
+  surface,
+  compact = false,
+}: {
+  source: ToolSource;
+  surface?: SessionSurface;
+  compact?: boolean;
+}) {
   const pad = compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-[10.5px]';
   if (source === 'antigravity') {
+    if (surface === 'app') {
+      return (
+        <span
+          className={`inline-flex items-center gap-1 ${pad} rounded-md font-mono font-medium bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] border border-[var(--accent-teal-border)] whitespace-nowrap`}
+        >
+          <AppWindow className="w-3 h-3 shrink-0" />
+          Antigravity App
+        </span>
+      );
+    }
     return (
       <span
         className={`inline-flex items-center gap-1 ${pad} rounded-md font-mono font-medium bg-[var(--accent-sky-soft)] text-[var(--tool-antigravity)] border border-[var(--accent-sky-border)] whitespace-nowrap`}
       >
         <Terminal className="w-3 h-3 shrink-0" />
-        Antigravity
+        {surface === 'cli' ? 'Antigravity CLI' : 'Antigravity'}
       </span>
     );
   }
@@ -3619,9 +3657,35 @@ export default function App() {
 
                       <td className="py-2.5 px-2 xl:px-3 whitespace-nowrap">
                         <div className="flex flex-wrap items-center gap-1">
-                          {ws.sources.map((src) => (
-                            <ToolBadge key={src} source={src} compact={ws.sources.length > 1} />
-                          ))}
+                          {(() => {
+                            const agySurfaces = getWorkspaceAntigravitySurfaces(ws.chats);
+                            const badgeItems: Array<{
+                              key: string;
+                              source: ToolSource;
+                              surface?: SessionSurface;
+                            }> = [];
+                            for (const src of ws.sources) {
+                              if (src === 'antigravity' && agySurfaces.length > 0) {
+                                for (const surf of agySurfaces) {
+                                  badgeItems.push({
+                                    key: surf ? `antigravity-${surf}` : 'antigravity',
+                                    source: 'antigravity',
+                                    surface: surf,
+                                  });
+                                }
+                              } else {
+                                badgeItems.push({ key: src, source: src });
+                              }
+                            }
+                            return badgeItems.map((b) => (
+                              <ToolBadge
+                                key={b.key}
+                                source={b.source}
+                                surface={b.surface}
+                                compact={badgeItems.length > 1}
+                              />
+                            ));
+                          })()}
                         </div>
                       </td>
 
@@ -3839,7 +3903,7 @@ export default function App() {
                                               />
                                             </button>
 
-                                            <ToolBadge source={chat.source} compact />
+                                            <ToolBadge source={chat.source} surface={chat.surface} compact />
 
                                             <span
                                               className="text-xs font-medium text-[var(--ink-primary)] min-w-0 flex-1 sm:flex-initial truncate max-w-full sm:max-w-[380px] lg:max-w-[480px]"

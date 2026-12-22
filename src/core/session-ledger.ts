@@ -1,7 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { SessionStats } from './types.js';
+import type { SessionStats, SessionSurface } from './types.js';
+
+function inferSurfaceFromPath(source: SessionStats['source'], filePath?: string): SessionSurface | undefined {
+  if (source !== 'antigravity' || !filePath) return undefined;
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  if (/(?:^|\/)antigravity-cli(?:\/|$)/.test(norm)) return 'cli';
+  if (/(?:^|\/)antigravity(?:\/|$)/.test(norm)) return 'app';
+  return undefined;
+}
 
 export interface SessionLedgerFile {
   version: 1;
@@ -113,6 +121,10 @@ function loadLedgerState(): LedgerState {
           Number.isFinite(v.cacheSavingsUSD) &&
           Array.isArray(v.turnHistory)
         ) {
+          if (v.source === 'antigravity' && v.surface !== 'cli' && v.surface !== 'app') {
+            const inferred = inferSurfaceFromPath(v.source, v.filePath);
+            if (inferred) v.surface = inferred;
+          }
           sessions.set(k, v);
         }
       }
@@ -447,6 +459,7 @@ function hasSessionChanged(prev: SessionStats | undefined, next: SessionStats): 
   if (prev.lastActiveAt !== next.lastActiveAt) return true;
   if (prev.sessionTitle !== next.sessionTitle) return true;
   if ((prev.forkedFromId || '') !== (next.forkedFromId || '')) return true;
+  if ((prev.surface || '') !== (next.surface || '')) return true;
   if (prev.workspace !== next.workspace) return true;
   if (prev.primaryModelLabel !== next.primaryModelLabel) return true;
   if (prev.turnHistory.length !== next.turnHistory.length) return true;
@@ -946,6 +959,12 @@ function sanitizeImportedSession(val: SessionStats, nowIso: string): SessionStat
   };
   if (typeof val.forkedFromId === 'string' && val.forkedFromId.trim()) {
     clean.forkedFromId = val.forkedFromId.trim();
+  }
+  if (val.surface === 'cli' || val.surface === 'app') {
+    clean.surface = val.surface;
+  } else if (clean.source === 'antigravity') {
+    const inferred = inferSurfaceFromPath(clean.source, clean.filePath);
+    if (inferred) clean.surface = inferred;
   }
   if (val.untrackedHistory) {
     clean.untrackedHistory = true;

@@ -2,6 +2,8 @@ import type { ProviderId, ProviderQuotaSnapshot } from './quota/types.js';
 
 export type ToolSource = 'antigravity' | 'claude' | 'codex';
 
+export type SessionSurface = 'cli' | 'app';
+
 export type OrchestratorRole = 'planner' | 'executor';
 
 export type DashboardSectionId =
@@ -143,6 +145,7 @@ export interface SessionStats {
   sessionId: string;
   sessionTitle: string;
   source: ToolSource;
+  surface?: SessionSurface;
   workspace: string;
   workspaceName: string;
   filePath: string;

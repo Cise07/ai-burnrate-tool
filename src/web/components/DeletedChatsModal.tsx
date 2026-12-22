@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppWindow,
   Bot,
   Check,
   Clock,
@@ -21,7 +22,7 @@ import {
   getSessionSubagentBreakdown,
   type Currency,
 } from '../../core/analytics';
-import type { HooksStatus, SessionStats, ToolSource } from '../../core/types';
+import type { HooksStatus, SessionStats, SessionSurface, ToolSource } from '../../core/types';
 
 interface DeletedChatsModalProps {
   isOpen: boolean;
@@ -78,12 +79,20 @@ function fmtPreciseDate(iso: string): { date: string; time: string } {
   return { date: `${dd}/${mm}/${yyyy}`, time: `${hh}:${min}` };
 }
 
-function CompactSourceBadge({ source }: { source: ToolSource }) {
+function CompactSourceBadge({ source, surface }: { source: ToolSource; surface?: SessionSurface }) {
   if (source === 'antigravity') {
+    if (surface === 'app') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded-md font-mono font-medium bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] border border-[var(--accent-teal-border)] whitespace-nowrap">
+          <AppWindow className="w-2.5 h-2.5 shrink-0" />
+          Antigravity App
+        </span>
+      );
+    }
     return (
       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded-md font-mono font-medium bg-[var(--accent-sky-soft)] text-[var(--tool-antigravity)] border border-[var(--accent-sky-border)] whitespace-nowrap">
         <Terminal className="w-2.5 h-2.5 shrink-0" />
-        Antigravity
+        {surface === 'cli' ? 'Antigravity CLI' : 'Antigravity'}
       </span>
     );
   }
@@ -515,7 +524,7 @@ export function DeletedChatsModal({
                         >
                           {chat.sessionTitle || chat.sessionId}
                         </span>
-                        <CompactSourceBadge source={chat.source} />
+                        <CompactSourceBadge source={chat.source} surface={chat.surface} />
                         <span
                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--accent-rose-soft)] border border-[var(--accent-rose-border)] text-[10px] font-mono text-[var(--accent-rose)] whitespace-nowrap"
                           title={
